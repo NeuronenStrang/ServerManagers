@@ -1,4 +1,9 @@
-# Game Server Status Monitor für LilyGO T-Display-S3
+# Projekte für den LilyGO T-Display-S3
+
+- [Rizz Bot](RizzBot/README.md): Roboter mit Anmachsprüchen und Rizz-O-Meter
+- Game Server Status Monitor (diese Seite)
+
+## Game Server Status Monitor
 
 Ein kleines Live-Dashboard für deine Dedicated Server (ARK, Conan Exiles, Atlas
 und alles andere, was die Steam-Query beantwortet). Der T-Display-S3 fragt die
@@ -32,7 +37,7 @@ Server übers WLAN ab und zeigt an:
 
 ```bash
 cd TDisplayS3
-pio run -t upload
+pio run -e serverstatus -t upload
 pio device monitor
 ```
 
@@ -40,7 +45,7 @@ pio device monitor
 
 - Boardpaket **esp32 by Espressif** (Version 3.x) installieren
 - Bibliothek **LovyanGFX** installieren
-- Ordner `ServerStatus` öffnen, dann unter *Werkzeuge*:
+- `ServerStatus/ServerStatus.ino` öffnen, dann unter *Werkzeuge*:
   - Board: **ESP32S3 Dev Module**
   - USB CDC On Boot: **Enabled**
   - Flash Size: **16MB**
