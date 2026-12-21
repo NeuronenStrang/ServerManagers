@@ -10,11 +10,13 @@
 #include <esp_random.h>
 #include <esp_heap_caps.h>
 #include <mbedtls/sha256.h>
+#include <vector>
 #include "root_cas.h"
 
 static const char* SPOTIFY_REDIRECT_URI = "http://127.0.0.1:8888/callback";
 static const char* SPOTIFY_SCOPES =
-    "user-read-playback-state user-modify-playback-state user-read-currently-playing";
+    "user-read-playback-state user-modify-playback-state user-read-currently-playing "
+    "user-library-read user-library-modify";
 
 struct PlayerInfo {
   bool hasTrack = false;
@@ -23,7 +25,20 @@ struct PlayerInfo {
   String id, title, artist, album, device, coverUrl;
   uint32_t durationMs = 0, progressMs = 0;
   int volume = -1;
+  bool supportsVolume = true;
+  bool shuffle = false;
+  int repeat = 0;   // 0 aus, 1 Playlist/Album, 2 Song
   int coverWidth = 0;
+  String uri() const { return String(isEpisode ? "spotify:episode:" : "spotify:track:") + id; }
+};
+
+struct DeviceInfo {
+  String id, name, type;
+  bool active = false;
+};
+
+struct QueueItem {
+  String title, artist;
 };
 
 class SpotifyClient {
@@ -36,6 +51,7 @@ public:
     _clientId = prefs->getString("cid", "");
     _refreshToken = prefs->getString("rt", "");
     _verifier = prefs->getString("ver", "");
+    _scope = prefs->getString("scope", "");
     _api.setCACert(SPOTIFY_ROOT_CAS);
     _acc.setCACert(SPOTIFY_ROOT_CAS);
     _img.setInsecure();   // Albumcover sind oeffentlich, hier wird nichts Geheimes uebertragen
@@ -51,6 +67,8 @@ public:
   bool hasClientId() const { return _clientId.length() > 0; }
   bool loggedIn() const { return _refreshToken.length() > 0; }
   const String& lastError() const { return _lastError; }
+  // true, wenn der Login aelter ist als die Like-Funktion (dann einmal neu anmelden)
+  bool missingLibraryScope() const { return loggedIn() && _scope.length() && _scope.indexOf("user-library-modify") < 0; }
 
   void setClientId(const String& id) {
     _clientId = id;
@@ -62,7 +80,9 @@ public:
   void logout() {
     _refreshToken = "";
     _accessToken = "";
+    _scope = "";
     _prefs->remove("rt");
+    _prefs->remove("scope");
   }
 
   // Erzeugt den Anmelde-Link (PKCE). Der Verifier wird gespeichert, damit ein
@@ -140,24 +160,94 @@ public:
   int retryAfterSeconds() const { return _retryAfter > 0 ? _retryAfter : 10; }
 
   // method: "PUT"/"POST", path z.B. "/me/player/next"
-  int command(const char* method, const String& path) {
+  int command(const char* method, const String& path, const String& body = String()) {
     if (!ensureToken()) return AUTH;
-    HTTPClient http;
-    prepare(http, _api, "https://api.spotify.com/v1" + path);
-    http.addHeader("Content-Length", "0");
-    int code = http.sendRequest(method, (uint8_t*)nullptr, 0);
-    http.end();
-    if (code <= 0 && handleTlsError(_api)) {
+    int code = -1;
+    for (int attempt = 0; attempt < 2; attempt++) {
+      HTTPClient http;
       prepare(http, _api, "https://api.spotify.com/v1" + path);
-      http.addHeader("Content-Length", "0");
-      code = http.sendRequest(method, (uint8_t*)nullptr, 0);
+      if (body.length()) {
+        http.addHeader("Content-Type", "application/json");
+        code = http.sendRequest(method, body);
+      } else {
+        http.addHeader("Content-Length", "0");
+        code = http.sendRequest(method, (uint8_t*)nullptr, 0);
+      }
       http.end();
+      if (code > 0 || !handleTlsError(_api)) break;
     }
+    _lastCode = code;
     if (code >= 200 && code < 300) return OK;
     if (code == 401) { _accessToken = ""; return AUTH; }
     if (code == 403) return PREMIUM;
     if (code == 404) return NO_DEVICE;
     return NET_ERROR;
+  }
+
+  int lastCode() const { return _lastCode; }
+
+  int setVolume(int v) { return command("PUT", "/me/player/volume?volume_percent=" + String(constrain(v, 0, 100))); }
+  int setShuffle(bool on) { return command("PUT", String("/me/player/shuffle?state=") + (on ? "true" : "false")); }
+  int setRepeat(int mode) {
+    static const char* M[] = {"off", "context", "track"};
+    return command("PUT", String("/me/player/repeat?state=") + M[mode % 3]);
+  }
+  int transfer(const String& deviceId) {
+    return command("PUT", "/me/player", "{\"device_ids\":[\"" + deviceId + "\"],\"play\":true}");
+  }
+
+  // Lieblingssongs (seit 2026: /me/library mit Spotify-URIs)
+  int setLiked(const String& uri, bool like) {
+    const char* m = like ? "PUT" : "DELETE";
+    int r = command(m, "/me/library?uris=" + urlEncode(uri));
+    if (r != OK && _lastCode == 400) r = command(m, "/me/library", "{\"uris\":[\"" + uri + "\"]}");
+    return r;
+  }
+
+  // 1 = gespeichert, 0 = nicht gespeichert, -1 = unbekannt
+  int isLiked(const String& uri) {
+    String body;
+    if (getJson("/me/library/contains?uris=" + urlEncode(uri), body) != 200) return -1;
+    JsonDocument doc;
+    if (deserializeJson(doc, body) || !doc.is<JsonArray>() || doc.size() == 0) return -1;
+    return doc[0].as<bool>() ? 1 : 0;
+  }
+
+  bool getDevices(std::vector<DeviceInfo>& out) {
+    String body;
+    if (getJson("/me/player/devices", body) != 200) return false;
+    JsonDocument doc;
+    if (deserializeJson(doc, body)) return false;
+    out.clear();
+    for (JsonObject d : doc["devices"].as<JsonArray>()) {
+      DeviceInfo di;
+      di.id = d["id"] | "";
+      di.name = d["name"] | "";
+      di.type = d["type"] | "";
+      di.active = d["is_active"] | false;
+      if (di.id.length()) out.push_back(di);
+    }
+    return true;
+  }
+
+  bool getQueue(std::vector<QueueItem>& out, size_t maxItems = 20) {
+    String body;
+    if (getJson("/me/player/queue", body) != 200) return false;
+    JsonDocument filter;
+    filter["queue"][0]["name"] = true;
+    filter["queue"][0]["artists"][0]["name"] = true;
+    filter["queue"][0]["show"]["name"] = true;
+    JsonDocument doc;
+    if (deserializeJson(doc, body, DeserializationOption::Filter(filter))) return false;
+    out.clear();
+    for (JsonObject q : doc["queue"].as<JsonArray>()) {
+      if (out.size() >= maxItems) break;
+      QueueItem it;
+      it.title = q["name"] | "";
+      it.artist = q["artists"][0]["name"] | (q["show"]["name"] | "");
+      out.push_back(it);
+    }
+    return true;
   }
 
   // Laedt ein Bild komplett in den Speicher (PSRAM). Aufrufer gibt mit free() frei.
@@ -200,6 +290,21 @@ private:
       return true;
     }
     return err != 0;   // anderer TLS-Fehler: einmal neu versuchen
+  }
+
+  int getJson(const String& path, String& body) {
+    if (!ensureToken()) return 401;
+    int code = -1;
+    for (int attempt = 0; attempt < 2; attempt++) {
+      HTTPClient http;
+      prepare(http, _api, "https://api.spotify.com/v1" + path);
+      code = http.GET();
+      if (code == 200) body = http.getString();
+      http.end();
+      if (code > 0 || !handleTlsError(_api)) break;
+    }
+    if (code == 401) _accessToken = "";
+    return code;
   }
 
   void prepare(HTTPClient& http, NetworkClientSecure& client, const String& url) {
@@ -253,6 +358,8 @@ private:
     }
     _accessToken = doc["access_token"] | "";
     _tokenExpires = millis() + (uint32_t)(doc["expires_in"] | 3600) * 1000;
+    String sc = doc["scope"] | "";
+    if (sc.length() && sc != _scope) { _scope = sc; _prefs->putString("scope", sc); }
     String rt = doc["refresh_token"] | "";
     if (rt.length() && rt != _refreshToken) {   // Spotify tauscht den Refresh-Token aus
       _refreshToken = rt;
@@ -269,6 +376,9 @@ private:
     filter["currently_playing_type"] = true;
     filter["device"]["name"] = true;
     filter["device"]["volume_percent"] = true;
+    filter["device"]["supports_volume"] = true;
+    filter["shuffle_state"] = true;
+    filter["repeat_state"] = true;
     filter["item"]["id"] = true;
     filter["item"]["name"] = true;
     filter["item"]["duration_ms"] = true;
@@ -289,6 +399,10 @@ private:
     out.progressMs = doc["progress_ms"] | 0;
     out.device = doc["device"]["name"] | "";
     out.volume = doc["device"]["volume_percent"] | -1;
+    out.supportsVolume = doc["device"]["supports_volume"] | true;
+    out.shuffle = doc["shuffle_state"] | false;
+    String rep = doc["repeat_state"] | "off";
+    out.repeat = rep == "track" ? 2 : rep == "context" ? 1 : 0;
     JsonObject item = doc["item"];
     if (item.isNull()) return true;   // z.B. Werbung oder unbekannter Inhalt
 
@@ -363,7 +477,8 @@ private:
   NetworkClientSecure _api, _img, _acc;
   String _clientId, _refreshToken, _accessToken, _verifier, _lastError;
   uint32_t _tokenExpires = 0;
-  String _tlsError;
+  String _tlsError, _scope;
+  int _lastCode = 0;
   bool _unverified = false;
   int _retryAfter = 0;
 };

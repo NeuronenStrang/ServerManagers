@@ -1,10 +1,13 @@
 // Spotify-Player fuer LilyGO T-Display-S3
 //
-// Tasten (im Player):
-//   links kurz   vorheriger Titel        links halten   zurueckspulen
-//   rechts kurz  naechster Titel         rechts halten  vorspulen
-//   beide kurz   Play / Pause            beide 2 s      Helligkeit
-// Rechte Taste beim Einschalten halten: alle Einstellungen loeschen.
+// Tasten im Player:
+//   links kurz     vorheriger Titel       links halten    zurueckspulen
+//   rechts kurz    naechster Titel        rechts halten   vorspulen
+//   beide kurz     Play / Pause           beide halten    Menue
+// Im Menue:
+//   links kurz     naechster Eintrag      rechts kurz     auswaehlen / aendern
+//   links halten   zurueck                beide kurz      Menue schliessen
+// Rechte Taste beim Einschalten 3 s halten: alle Einstellungen loeschen.
 
 #include <Arduino.h>
 #include <WiFi.h>
@@ -12,16 +15,15 @@
 #include <DNSServer.h>
 #include <ESPmDNS.h>
 #include <Preferences.h>
+#include <time.h>
 #include "board.h"
 #include "player_ui.h"
 #include "spotify.h"
 #include "web_pages.h"
 
-#ifndef SCREEN_ROTATION
-  #define SCREEN_ROTATION 1   // 3 = um 180 Grad gedreht
-#endif
-
+static const char* FW_VERSION = "2.0";
 static const char* AP_NAME = "Spotify-Display";
+static const char* TIMEZONE = "CET-1CEST,M3.5.0,M10.5.0/3";   // Deutschland
 
 static LGFX_TDisplayS3 lcd;
 static LGFX_Sprite spr(&lcd);
@@ -35,25 +37,58 @@ static SemaphoreHandle_t uiMutex;
 #define UI_LOCK()   xSemaphoreTake(uiMutex, portMAX_DELAY)
 #define UI_UNLOCK() xSemaphoreGive(uiMutex)
 
-enum CmdType : uint8_t { CMD_PLAYPAUSE, CMD_NEXT, CMD_PREV, CMD_SEEK };
+enum CmdType : uint8_t {
+  CMD_PLAYPAUSE, CMD_PAUSE, CMD_NEXT, CMD_PREV, CMD_SEEK, CMD_VOLUME, CMD_SHUFFLE,
+  CMD_REPEAT, CMD_LIKE, CMD_DEVICES, CMD_TRANSFER, CMD_QUEUE
+};
 struct Cmd { CmdType type; int32_t arg; };
 static QueueHandle_t cmdQueue;
 
-// Auftraege aus dem Web-Interface an den Netzwerk-Task
 static SemaphoreHandle_t webMutex;
 static String pendingCode, pendingClientId, webStatus;
 static bool pendingLogout = false;
 
 static bool apMode = false;
 static String ipText;
-static uint8_t brightness = 255;
-static const uint8_t BRIGHT_STEPS[] = {255, 140, 50};
-static uint8_t brightIdx = 0;
+static std::vector<DeviceInfo> devices;   // geschuetzt durch uiMutex
+
+// ---- Einstellungen ---------------------------------------------------------------------
+struct Settings {
+  uint8_t design = ui::D_CLASSIC, viz = 0, bright = 0, standby = 1, rotate = 0;
+} cfg;
+static const uint8_t BRIGHT_LEVELS[] = {255, 160, 90, 40};
+static const char* BRIGHT_NAMES[] = {"100 %", "60 %", "35 %", "15 %"};
+static const int STANDBY_MIN[] = {2, 5, 15, 0};
+static const char* STANDBY_NAMES[] = {"nach 2 min", "nach 5 min", "nach 15 min", "nie"};
+static const int SLEEP_STEPS[] = {0, 15, 30, 45, 60, 90};
+static const char* DESIGN_NAMES[] = {"Klassisch", "Ambient", "Vinyl", "Uhr"};
+static const char* REPEAT_NAMES[] = {"aus", "Playlist", "Song"};
+
+static void loadSettings() {
+  cfg.design = prefs.getUChar("design", ui::D_CLASSIC) % ui::D_COUNT;
+  cfg.viz = prefs.getUChar("viz", 0);
+  cfg.bright = prefs.getUChar("bright", 0) % 4;
+  cfg.standby = prefs.getUChar("standby", 1) % 4;
+  cfg.rotate = prefs.getUChar("rot", 0) % 2;
+}
+static void saveSettings() {
+  prefs.putUChar("design", cfg.design);
+  prefs.putUChar("viz", cfg.viz);
+  prefs.putUChar("bright", cfg.bright);
+  prefs.putUChar("standby", cfg.standby);
+  prefs.putUChar("rot", cfg.rotate);
+}
+
+// Zeitpunkte, an denen der Nutzer etwas geaendert hat: so lange ueberschreibt
+// der naechste Abruf die sofort angezeigte Aenderung nicht.
+static volatile uint32_t volTouched = 0, modeTouched = 0, likeTouched = 0;
+static uint32_t sleepEnd = 0;   // 0 = aus
 
 static void toast(const char* msg, uint32_t ms = 2200) {
   st.toast = msg;
   st.toastUntil = millis() + ms;
 }
+static bool recently(uint32_t t, uint32_t ms) { return t && millis() - t < ms; }
 
 // ---- Cover -------------------------------------------------------------------------
 static uint16_t accentFromCover(LGFX_Sprite* c) {
@@ -69,8 +104,7 @@ static uint16_t accentFromCover(LGFX_Sprite* c) {
     }
   if (wsum < 50) return ui::C_GREEN;
   r /= wsum; g /= wsum; b /= wsum;
-  float mx = max(r, max(g, b));
-  float k = 235.0f / mx;   // auf gut sichtbare Helligkeit ziehen
+  float k = 235.0f / max(r, max(g, b));
   return ui::rgb(min(255.0f, r * k), min(255.0f, g * k), min(255.0f, b * k));
 }
 
@@ -80,17 +114,12 @@ static void loadCover(const String& url, int width) {
   LGFX_Sprite* sp = nullptr;
   uint16_t accent = ui::C_GREEN;
   if (url.length() && spotify.download(url, buf, len)) {
-    sp = new LGFX_Sprite();
-    sp->setPsram(true);
-    sp->setColorDepth(16);
-    if (sp->createSprite(150, 150)) {
+    sp = ui::newSprite(150, 150);
+    if (sp) {
       sp->fillScreen(TFT_BLACK);
       float scale = 150.0f / (width > 0 ? width : 300);
       sp->drawJpg(buf, len, 0, 0, 150, 150, 0, 0, scale, scale);
       accent = accentFromCover(sp);
-    } else {
-      delete sp;
-      sp = nullptr;
     }
     free(buf);
   }
@@ -98,11 +127,14 @@ static void loadCover(const String& url, int width) {
   LGFX_Sprite* old = st.cover;
   st.cover = sp;
   st.accent = accent;
+  st.derivedFrom = nullptr;          // Hintergrund/Platte neu erzeugen
+  ui::freeSprite(st.backdrop);
+  ui::freeSprite(st.disc);
   UI_UNLOCK();
-  if (old) { old->deleteSprite(); delete old; }
+  ui::freeSprite(old);
 }
 
-// ---- Netzwerk-Task (Core 0) ------------------------------------------------------
+// ---- Netzwerk-Task (Core 0) ------------------------------------------------------------
 static void showAuthScreen() {
   UI_LOCK();
   st.screen = ui::Screen::SetupAuth;
@@ -113,38 +145,107 @@ static void showAuthScreen() {
   UI_UNLOCK();
 }
 
-static void handleCommand(const Cmd& c) {
-  int res = SpotifyClient::OK;
+static void resultToast(int res, const char* okMsg = nullptr) {
+  UI_LOCK();
+  if (res == SpotifyClient::OK) { if (okMsg) toast(okMsg, 1500); }
+  else if (res == SpotifyClient::PREMIUM) toast("Nicht erlaubt (Premium nötig?)", 3000);
+  else if (res == SpotifyClient::NO_DEVICE) toast("Kein aktives Spotify-Gerät", 3000);
+  else toast("Verbindungsproblem");
+  UI_UNLOCK();
+}
+
+static void refreshQueue(bool toList) {
+  std::vector<QueueItem> q;
+  bool ok = spotify.getQueue(q, toList ? 20 : 1);
+  UI_LOCK();
+  if (ok && !q.empty()) {
+    st.nextTitle = q[0].title.c_str();
+    st.nextArtist = q[0].artist.c_str();
+  } else if (ok) {
+    st.nextTitle.clear();
+    st.nextArtist.clear();
+  }
+  if (toList && st.overlay == ui::Overlay::List) {
+    st.listItems.clear();
+    for (auto& it : q) st.listItems.push_back(std::string(it.title.c_str()) + "  ·  " + it.artist.c_str());
+    st.listIndex = 0;
+    st.listLoading = false;
+    if (!ok) st.listItems.push_back("Warteschlange nicht verfügbar");
+  }
+  UI_UNLOCK();
+}
+
+static void handleCommand(const Cmd& c, String& lastUri) {
   switch (c.type) {
     case CMD_PLAYPAUSE: {
       UI_LOCK();
       bool wasPlaying = st.playing;
       st.progressMs = ui::currentProgress(st, millis());
       st.fetchedAt = millis();
-      st.playing = !wasPlaying;   // sofort anzeigen
+      st.playing = !wasPlaying;
       UI_UNLOCK();
-      res = spotify.command("PUT", wasPlaying ? "/me/player/pause" : "/me/player/play");
+      resultToast(spotify.command("PUT", wasPlaying ? "/me/player/pause" : "/me/player/play"));
       break;
     }
-    case CMD_NEXT: res = spotify.command("POST", "/me/player/next"); break;
-    case CMD_PREV: res = spotify.command("POST", "/me/player/previous"); break;
-    case CMD_SEEK: res = spotify.command("PUT", "/me/player/seek?position_ms=" + String(c.arg)); break;
+    case CMD_PAUSE: spotify.command("PUT", "/me/player/pause"); break;
+    case CMD_NEXT: resultToast(spotify.command("POST", "/me/player/next")); break;
+    case CMD_PREV: resultToast(spotify.command("POST", "/me/player/previous")); break;
+    case CMD_SEEK: resultToast(spotify.command("PUT", "/me/player/seek?position_ms=" + String(c.arg))); break;
+    case CMD_VOLUME: resultToast(spotify.setVolume(c.arg)); break;
+    case CMD_SHUFFLE: resultToast(spotify.setShuffle(c.arg), c.arg ? "Zufall an" : "Zufall aus"); break;
+    case CMD_REPEAT: resultToast(spotify.setRepeat(c.arg)); break;
+    case CMD_LIKE: {
+      if (spotify.missingLibraryScope()) {
+        UI_LOCK();
+        st.liked = -1;
+        toast("Für Likes einmal neu anmelden (Webseite)", 3500);
+        UI_UNLOCK();
+        break;
+      }
+      int r = spotify.setLiked(lastUri, c.arg);
+      UI_LOCK();
+      if (r == SpotifyClient::OK) toast(c.arg ? "Zu Lieblingssongs hinzugefügt" : "Aus Lieblingssongs entfernt", 1800);
+      else { st.liked = c.arg ? 0 : 1; toast("Like nicht möglich", 2500); }
+      UI_UNLOCK();
+      break;
+    }
+    case CMD_DEVICES: {
+      std::vector<DeviceInfo> d;
+      bool ok = spotify.getDevices(d);
+      UI_LOCK();
+      devices = d;
+      if (st.overlay == ui::Overlay::List) {
+        st.listItems.clear();
+        st.listActive = -1;
+        for (size_t i = 0; i < d.size(); i++) {
+          st.listItems.push_back(std::string(d[i].name.c_str()) + "  (" + d[i].type.c_str() + ")");
+          if (d[i].active) st.listActive = i;
+        }
+        st.listIndex = st.listActive > 0 ? st.listActive : 0;
+        st.listLoading = false;
+        if (!ok) st.listItems.push_back("Geräte nicht abrufbar");
+      }
+      UI_UNLOCK();
+      break;
+    }
+    case CMD_TRANSFER: {
+      UI_LOCK();
+      String id = c.arg >= 0 && c.arg < (int)devices.size() ? devices[c.arg].id : String();
+      String name = c.arg >= 0 && c.arg < (int)devices.size() ? devices[c.arg].name : String();
+      UI_UNLOCK();
+      if (id.length()) resultToast(spotify.transfer(id), ("Spielt jetzt auf " + name).c_str());
+      break;
+    }
+    case CMD_QUEUE: refreshQueue(true); break;
   }
-  UI_LOCK();
-  if (res == SpotifyClient::PREMIUM) toast("Nicht erlaubt (Premium nötig?)", 3000);
-  else if (res == SpotifyClient::NO_DEVICE) toast("Kein aktives Spotify-Gerät", 3000);
-  else if (res == SpotifyClient::NET_ERROR) toast("Verbindungsproblem");
-  UI_UNLOCK();
 }
 
 static void netTask(void*) {
-  String lastTrack;
-  uint32_t nextPoll = 0;
-  uint32_t lastErrToast = 0;
+  String lastTrack, lastUri;
+  uint32_t nextPoll = 0, lastErrToast = 0, nextQueue = 0;
   bool authShown = false;
 
   for (;;) {
-    // Auftraege aus dem Browser
     xSemaphoreTake(webMutex, portMAX_DELAY);
     String code = pendingCode, cid = pendingClientId;
     bool doLogout = pendingLogout;
@@ -164,11 +265,11 @@ static void netTask(void*) {
     }
 
     if (!spotify.loggedIn() || WiFi.status() != WL_CONNECTED) {
-      if (!authShown && WiFi.status() == WL_CONNECTED) { showAuthScreen(); authShown = true; }
+      if (!authShown && WiFi.status() == WL_CONNECTED && !spotify.loggedIn()) { showAuthScreen(); authShown = true; }
       vTaskDelay(pdMS_TO_TICKS(200));
       continue;
     }
-    if (authShown || st.screen != ui::Screen::Player) {
+    if (st.screen != ui::Screen::Player) {
       authShown = false;
       UI_LOCK();
       st.screen = ui::Screen::Player;
@@ -178,17 +279,17 @@ static void netTask(void*) {
     Cmd c;
     int32_t wait = (int32_t)(nextPoll - millis());
     if (xQueueReceive(cmdQueue, &c, pdMS_TO_TICKS(wait > 0 ? min<int32_t>(wait, 200) : 0)) == pdTRUE) {
-      handleCommand(c);
-      nextPoll = millis() + 350;   // Spotify braucht einen Moment
+      handleCommand(c, lastUri);
+      if (c.type <= CMD_SEEK || c.type == CMD_TRANSFER) nextPoll = millis() + 400;
       continue;
     }
     if ((int32_t)(millis() - nextPoll) < 0) continue;
 
     PlayerInfo info;
-    int code2 = spotify.getPlayer(info);
+    int res = spotify.getPlayer(info);
     uint32_t now = millis();
 
-    if (code2 == 200 || code2 == 204) {
+    if (res == 200 || res == 204) {
       bool newTrack = info.id != lastTrack;
       UI_LOCK();
       st.hasTrack = info.hasTrack;
@@ -200,24 +301,41 @@ static void netTask(void*) {
       st.album = info.album.c_str();
       st.device = info.device.c_str();
       st.durationMs = info.durationMs;
-      st.volume = info.volume;
+      st.supportsVolume = info.supportsVolume;
+      if (!recently(volTouched, 2500) && st.overlay != ui::Overlay::Volume) st.volume = info.volume;
+      if (!recently(modeTouched, 2500)) { st.shuffle = info.shuffle; st.repeat = info.repeat; }
       if (st.seekPreviewMs < 0) {
         st.progressMs = info.progressMs;
         st.fetchedAt = now;
       }
+      if (newTrack) { st.liked = -1; st.nextTitle.clear(); st.nextArtist.clear(); }
       UI_UNLOCK();
+
       if (newTrack) {
         lastTrack = info.id;
+        lastUri = info.uri();
         loadCover(info.coverUrl, info.coverWidth);
+        if (info.hasTrack) {
+          int liked = spotify.missingLibraryScope() ? -1 : spotify.isLiked(lastUri);
+          UI_LOCK();
+          if (!recently(likeTouched, 2500)) st.liked = liked;
+          UI_UNLOCK();
+          nextQueue = 0;
+        }
       }
+      // "Als Naechstes" ab und zu aktualisieren (Warteschlange kann sich aendern)
+      if (info.hasTrack && (int32_t)(millis() - nextQueue) >= 0) {
+        refreshQueue(false);
+        nextQueue = millis() + 30000;
+      }
+
       uint32_t interval = info.playing ? 1500 : 4000;
-      // kurz vor Songende oefter nachsehen
       if (info.playing && info.durationMs > info.progressMs && info.durationMs - info.progressMs < interval)
         interval = info.durationMs - info.progressMs + 300;
       nextPoll = millis() + interval;
-    } else if (code2 == 429) {
+    } else if (res == 429) {
       nextPoll = now + spotify.retryAfterSeconds() * 1000;
-    } else if (code2 == 401 && !spotify.loggedIn()) {
+    } else if (res == 401 && !spotify.loggedIn()) {
       xSemaphoreTake(webMutex, portMAX_DELAY);
       webStatus = "<span class='err'>Spotify-Login abgelaufen, bitte neu anmelden.</span>";
       xSemaphoreGive(webMutex);
@@ -234,7 +352,7 @@ static void netTask(void*) {
   }
 }
 
-// ---- Web-Interface ---------------------------------------------------------------------
+// ---- Web-Interface ----------------------------------------------------------------------
 static String wifiOptions;
 
 static void setupApWeb() {
@@ -254,7 +372,7 @@ static void setupApWeb() {
     delay(1500);
     ESP.restart();
   });
-  server.onNotFound([] {   // Captive Portal: alles auf die Startseite
+  server.onNotFound([] {
     server.sendHeader("Location", "http://192.168.4.1/", true);
     server.send(302, "text/plain", "");
   });
@@ -266,6 +384,9 @@ static void setupStaWeb() {
     xSemaphoreTake(webMutex, portMAX_DELAY);
     String status = webStatus;
     xSemaphoreGive(webMutex);
+    if (spotify.missingLibraryScope())
+      status += "<br><span class='warn'><b>Neu:</b> Für die Like-Funktion bitte einmal unten auf "
+                "„Abmelden“ klicken und neu anmelden.</span>";
     if (spotify.unverified())
       status += "<br><small class='warn'>Hinweis: Das Spotify-Zertifikat konnte nicht geprüft werden, "
                 "die Verbindung läuft deshalb ohne Zertifikatsprüfung.</small>";
@@ -282,7 +403,7 @@ static void setupStaWeb() {
     pendingClientId = server.arg("cid");
     webStatus = "Client ID gespeichert. Jetzt anmelden.";
     xSemaphoreGive(webMutex);
-    delay(400);   // Netzwerk-Task uebernimmt die ID
+    delay(400);
     back();
   });
   server.on("/code", HTTP_POST, [] {
@@ -334,90 +455,314 @@ static void startApMode() {
   UI_UNLOCK();
 }
 
-// ---- Tasten -------------------------------------------------------------------------------
+// ---- Tasten -----------------------------------------------------------------------------
+enum Ev { EV_L, EV_R, EV_BOTH, EV_BOTH_HOLD, EV_L_HOLD, EV_R_HOLD, EV_L_HOLD_END, EV_R_HOLD_END };
+
 struct Btn {
-  uint8_t pin;
-  bool down = false;
-  bool held = false;
+  bool down = false, held = false;
   uint32_t downAt = 0;
 };
-static Btn bL{PIN_BUTTON_1}, bR{PIN_BUTTON_2};
-static bool combo = false;
-static uint32_t comboStart = 0, lastSeekStep = 0, lastInput = 0;
+static Btn btn[2];   // 0 = links, 1 = rechts (wie man das Display sieht)
+static bool combo = false, comboFired = false;
+static uint32_t comboAt = 0, lastInput = 0, lastRepeat = 0;
 
 static void sendCmd(CmdType t, int32_t arg = 0) {
   Cmd c{t, arg};
   xQueueSend(cmdQueue, &c, 0);
 }
 
-static void handleButtons() {
+// Liest die Tasten und liefert Ereignisse. Bei gedrehtem Bild sind links/rechts vertauscht.
+static int pollButtons(Ev* evs) {
+  int n = 0;
   uint32_t now = millis();
-  bool l = digitalRead(bL.pin) == LOW, r = digitalRead(bR.pin) == LOW;
-  Btn* bs[2] = {&bL, &bR};
-  bool states[2] = {l, r};
-
+  bool raw[2] = {digitalRead(PIN_BUTTON_1) == LOW, digitalRead(PIN_BUTTON_2) == LOW};
+  if (cfg.rotate) std::swap(raw[0], raw[1]);
   for (int i = 0; i < 2; i++) {
-    Btn& b = *bs[i];
-    Btn& o = *bs[1 - i];
-    bool d = states[i];
-    if (d && !b.down) {   // gedrueckt
+    Btn& b = btn[i];
+    Btn& o = btn[1 - i];
+    if (raw[i] && !b.down) {
       b.down = true; b.held = false; b.downAt = now;
       lastInput = now;
-      if (o.down && !o.held) { combo = true; comboStart = now; }
-    } else if (!d && b.down) {   // losgelassen
+      if (o.down && !o.held) { combo = true; comboFired = false; comboAt = now; }
+    } else if (!raw[i] && b.down) {
       b.down = false;
+      lastInput = now;
       if (combo) {
         if (!o.down) {
           combo = false;
-          if (now - comboStart > 1800) {
-            brightIdx = (brightIdx + 1) % sizeof(BRIGHT_STEPS);
-            brightness = BRIGHT_STEPS[brightIdx];
-          } else {
-            sendCmd(CMD_PLAYPAUSE);
-          }
+          if (!comboFired) evs[n++] = EV_BOTH;
         }
       } else if (b.held) {
-        UI_LOCK();
-        int32_t target = st.seekPreviewMs;
-        st.progressMs = target;
-        st.fetchedAt = now;
-        st.seekPreviewMs = -1;
-        UI_UNLOCK();
-        if (target >= 0) sendCmd(CMD_SEEK, target);
+        evs[n++] = i ? EV_R_HOLD_END : EV_L_HOLD_END;
       } else if (now - b.downAt > 30) {
-        sendCmd(i == 0 ? CMD_PREV : CMD_NEXT);
-        UI_LOCK();
-        toast(i == 0 ? "<< Zurück" : "Weiter >>", 900);
-        UI_UNLOCK();
+        evs[n++] = i ? EV_R : EV_L;
       }
     }
   }
-
-  // Spulen: Taste gehalten
+  if (combo && btn[0].down && btn[1].down && !comboFired && now - comboAt > 800) {
+    comboFired = true;
+    evs[n++] = EV_BOTH_HOLD;
+  }
   for (int i = 0; i < 2; i++) {
-    Btn& b = *bs[i];
-    if (!b.down || combo) continue;
-    if (!b.held && now - b.downAt > 450) {
+    Btn& b = btn[i];
+    if (b.down && !combo && !b.held && now - b.downAt > 500) {
       b.held = true;
-      UI_LOCK();
-      st.seekPreviewMs = ui::currentProgress(st, now);
-      UI_UNLOCK();
-      lastSeekStep = 0;
+      evs[n++] = i ? EV_R_HOLD : EV_L_HOLD;
     }
-    if (b.held && now - lastSeekStep > 180) {
-      lastSeekStep = now;
-      int32_t step = (now - b.downAt > 2500 ? 15000 : 5000) * (i == 0 ? -1 : 1);
-      UI_LOCK();
+  }
+  return n;
+}
+
+// ---- Menue ------------------------------------------------------------------------------
+enum MenuItem {
+  MI_LIKE, MI_VOLUME, MI_DEVICES, MI_QUEUE, MI_SHUFFLE, MI_REPEAT, MI_SLEEP, MI_DESIGN,
+  MI_VIZ, MI_BRIGHT, MI_STANDBY, MI_ROTATE, MI_INFO, MI_CLOSE, MI_COUNT
+};
+static enum { LIST_DEVICES, LIST_QUEUE } listKind;
+static uint32_t menuTouched = 0, volSendAt = 0;
+
+static void buildMenuRows() {   // unter UI_LOCK aufrufen
+  auto& r = st.menuRows;
+  r.clear();
+  char buf[32];
+  r.push_back({"Lieblingssong", st.liked == 1 ? "gespeichert" : st.liked == 0 ? "nein" : "–"});
+  snprintf(buf, sizeof(buf), "%d %%", st.volume < 0 ? 0 : st.volume);
+  r.push_back({"Lautstärke", st.volume < 0 ? "–" : buf});
+  std::string dev = st.device.size() > 18 ? st.device.substr(0, 17) + "…" : st.device;
+  r.push_back({"Gerät wechseln", dev.empty() ? "›" : dev});
+  r.push_back({"Warteschlange", "›"});
+  r.push_back({"Zufallswiedergabe", st.shuffle ? "an" : "aus"});
+  r.push_back({"Wiederholen", REPEAT_NAMES[st.repeat % 3]});
+  if (sleepEnd) snprintf(buf, sizeof(buf), "noch %d min", st.sleepMinutesLeft);
+  else snprintf(buf, sizeof(buf), "aus");
+  r.push_back({"Sleep-Timer", buf});
+  r.push_back({"Design", DESIGN_NAMES[cfg.design]});
+  r.push_back({"Equalizer-Animation", cfg.viz ? "an" : "aus"});
+  r.push_back({"Helligkeit", BRIGHT_NAMES[cfg.bright]});
+  r.push_back({"Uhr bei Pause", STANDBY_NAMES[cfg.standby]});
+  r.push_back({"Bild drehen", cfg.rotate ? "gedreht" : "normal"});
+  r.push_back({"Info", "›"});
+  r.push_back({"Menü schließen", ""});
+}
+
+static void openList(int kind) {   // unter UI_LOCK
+  listKind = kind == LIST_DEVICES ? LIST_DEVICES : LIST_QUEUE;
+  st.overlay = ui::Overlay::List;
+  st.listItems.clear();
+  st.listIndex = 0;
+  st.listActive = -1;
+  st.listLoading = true;
+  if (listKind == LIST_DEVICES) {
+    st.listTitle = "Gerät wechseln";
+    st.listHint = "links: weiter · rechts: abspielen · halten: zurück";
+  } else {
+    st.listTitle = "Als Nächstes";
+    st.listHint = "links: weiter · links halten: zurück";
+  }
+}
+
+static void openInfo() {   // unter UI_LOCK
+  st.overlay = ui::Overlay::Info;
+  st.listTitle = "Info";
+  st.listHint = "beliebige Taste: zurück";
+  st.listLoading = false;
+  st.listActive = -1;
+  st.listIndex = -1;
+  st.listItems.clear();
+  char buf[64];
+  st.listItems.push_back(std::string("Adresse: http://") + ipText.c_str());
+  snprintf(buf, sizeof(buf), "WLAN: %s (%d dBm)", WiFi.SSID().c_str(), (int)WiFi.RSSI());
+  st.listItems.push_back(buf);
+  snprintf(buf, sizeof(buf), "Speicher frei: %u KB intern, %u KB PSRAM",
+           (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024), (unsigned)(ESP.getFreePsram() / 1024));
+  st.listItems.push_back(buf);
+  uint32_t up = millis() / 60000;
+  snprintf(buf, sizeof(buf), "Laufzeit: %u h %02u min", (unsigned)(up / 60), (unsigned)(up % 60));
+  st.listItems.push_back(buf);
+  st.listItems.push_back(spotify.missingLibraryScope() ? "Likes: bitte neu anmelden" : "Spotify: verbunden");
+  st.listItems.push_back(spotify.unverified() ? "Zertifikat: ungeprüft" : "Zertifikat: geprüft");
+  st.listItems.push_back(std::string("Firmware: ") + FW_VERSION);
+}
+
+static void applyRotation() {
+  lcd.setRotation(cfg.rotate ? 3 : 1);
+}
+
+static void activateMenuItem(int i) {   // unter UI_LOCK
+  uint32_t now = millis();
+  switch (i) {
+    case MI_LIKE:
+      if (!st.hasTrack) { toast("Gerade läuft nichts"); break; }
+      st.liked = st.liked == 1 ? 0 : 1;
+      likeTouched = now;
+      sendCmd(CMD_LIKE, st.liked);
+      break;
+    case MI_VOLUME: st.overlay = ui::Overlay::Volume; st.volumeUntil = now + 3000; break;
+    case MI_DEVICES: openList(LIST_DEVICES); sendCmd(CMD_DEVICES); break;
+    case MI_QUEUE: openList(LIST_QUEUE); sendCmd(CMD_QUEUE); break;
+    case MI_SHUFFLE:
+      st.shuffle = !st.shuffle; modeTouched = now;
+      sendCmd(CMD_SHUFFLE, st.shuffle);
+      break;
+    case MI_REPEAT:
+      st.repeat = (st.repeat + 1) % 3; modeTouched = now;
+      sendCmd(CMD_REPEAT, st.repeat);
+      break;
+    case MI_SLEEP: {
+      int cur = sleepEnd ? (st.sleepMinutesLeft + 14) / 15 * 15 : 0;
+      int next = 0;
+      for (int k = 0; k < 6; k++) if (SLEEP_STEPS[k] > cur) { next = SLEEP_STEPS[k]; break; }
+      sleepEnd = next ? now + next * 60000UL : 0;
+      st.sleepMinutesLeft = next ? next : -1;
+      break;
+    }
+    case MI_DESIGN: cfg.design = (cfg.design + 1) % ui::D_COUNT; st.design = cfg.design; saveSettings(); break;
+    case MI_VIZ: cfg.viz = !cfg.viz; st.showViz = cfg.viz; saveSettings(); break;
+    case MI_BRIGHT: cfg.bright = (cfg.bright + 1) % 4; saveSettings(); break;
+    case MI_STANDBY: cfg.standby = (cfg.standby + 1) % 4; saveSettings(); break;
+    case MI_ROTATE: cfg.rotate = !cfg.rotate; saveSettings(); applyRotation(); break;
+    case MI_INFO: openInfo(); break;
+    case MI_CLOSE: st.overlay = ui::Overlay::None; break;
+  }
+  buildMenuRows();
+}
+
+static void changeVolume(int delta) {   // unter UI_LOCK
+  if (!st.supportsVolume) return;
+  int v = (st.volume < 0 ? 50 : st.volume) + delta;
+  st.volume = constrain(v, 0, 100);
+  st.volumeUntil = millis() + 2500;
+  volTouched = millis();
+  volSendAt = millis() + 250;
+}
+
+static void startSeek() {
+  st.seekPreviewMs = ui::currentProgress(st, millis());
+  lastRepeat = 0;
+}
+
+static void handleEvents() {
+  Ev evs[6];
+  int n = pollButtons(evs);
+  uint32_t now = millis();
+  UI_LOCK();
+  for (int k = 0; k < n; k++) {
+    Ev e = evs[k];
+    if (st.standby) {   // erster Druck weckt nur auf
+      st.standby = false;
+      if (e == EV_L_HOLD || e == EV_R_HOLD) btn[e == EV_R_HOLD].held = false;
+      continue;
+    }
+    menuTouched = now;
+    switch (st.overlay) {
+      case ui::Overlay::None:
+        if (e == EV_L) { sendCmd(CMD_PREV); toast("« Zurück", 800); }
+        else if (e == EV_R) { sendCmd(CMD_NEXT); toast("Weiter »", 800); }
+        else if (e == EV_BOTH) sendCmd(CMD_PLAYPAUSE);
+        else if (e == EV_BOTH_HOLD) { st.overlay = ui::Overlay::Menu; st.menuIndex = 0; buildMenuRows(); }
+        else if (e == EV_L_HOLD || e == EV_R_HOLD) { if (st.hasTrack) startSeek(); }
+        else if ((e == EV_L_HOLD_END || e == EV_R_HOLD_END) && st.seekPreviewMs >= 0) {
+          int32_t target = st.seekPreviewMs;
+          st.progressMs = target;
+          st.fetchedAt = now;
+          st.seekPreviewMs = -1;
+          sendCmd(CMD_SEEK, target);
+        }
+        break;
+      case ui::Overlay::Menu:
+        if (e == EV_L) st.menuIndex = (st.menuIndex + 1) % MI_COUNT;
+        else if (e == EV_R) activateMenuItem(st.menuIndex);
+        else if (e == EV_L_HOLD || e == EV_BOTH || e == EV_BOTH_HOLD) st.overlay = ui::Overlay::None;
+        break;
+      case ui::Overlay::Volume:
+        if (e == EV_L || e == EV_L_HOLD) changeVolume(-5);
+        else if (e == EV_R || e == EV_R_HOLD) changeVolume(5);
+        else if (e == EV_BOTH) { st.overlay = ui::Overlay::Menu; buildMenuRows(); }
+        break;
+      case ui::Overlay::List:
+        if (e == EV_L && !st.listItems.empty()) st.listIndex = (st.listIndex + 1) % st.listItems.size();
+        else if (e == EV_R && listKind == LIST_DEVICES && !st.listLoading && st.listIndex < (int)devices.size()) {
+          sendCmd(CMD_TRANSFER, st.listIndex);
+          st.overlay = ui::Overlay::None;
+        } else if (e == EV_L_HOLD) { st.overlay = ui::Overlay::Menu; buildMenuRows(); }
+        else if (e == EV_BOTH) st.overlay = ui::Overlay::None;
+        break;
+      case ui::Overlay::Info:
+        if (e == EV_L || e == EV_R || e == EV_BOTH || e == EV_L_HOLD) { st.overlay = ui::Overlay::Menu; buildMenuRows(); }
+        break;
+    }
+  }
+
+  // gehaltene Tasten: spulen bzw. Lautstaerke
+  for (int i = 0; i < 2; i++) {
+    if (!btn[i].down || !btn[i].held) continue;
+    if (st.overlay == ui::Overlay::None && st.seekPreviewMs >= 0 && now - lastRepeat > 180) {
+      lastRepeat = now;
+      int32_t step = (now - btn[i].downAt > 2500 ? 15000 : 5000) * (i == 0 ? -1 : 1);
       int32_t v = st.seekPreviewMs + step;
       if (v < 0) v = 0;
       if (st.durationMs && v > (int32_t)st.durationMs - 1000) v = st.durationMs - 1000;
       st.seekPreviewMs = v;
-      UI_UNLOCK();
+    } else if (st.overlay == ui::Overlay::Volume && now - lastRepeat > 150 && now - btn[i].downAt > 650) {
+      lastRepeat = now;
+      changeVolume(i == 0 ? -5 : 5);
     }
+  }
+
+  // Overlays automatisch schliessen
+  if (st.overlay == ui::Overlay::Volume && (int32_t)(now - st.volumeUntil) > 0) st.overlay = ui::Overlay::None;
+  if (st.overlay != ui::Overlay::None && st.overlay != ui::Overlay::Volume && now - menuTouched > 25000)
+    st.overlay = ui::Overlay::None;
+  UI_UNLOCK();
+
+  if (volSendAt && (int32_t)(now - volSendAt) >= 0) {
+    volSendAt = 0;
+    sendCmd(CMD_VOLUME, st.volume);
   }
 }
 
-// ---- Setup / Loop ---------------------------------------------------------------------------
+// ---- Uhr, Sleep-Timer, Standby ---------------------------------------------------------------
+static uint32_t lastMusic = 0;
+
+static void updateTimeAndStandby() {
+  uint32_t now = millis();
+  struct tm t;
+  bool haveTime = getLocalTime(&t, 0) && t.tm_year > 120;
+
+  UI_LOCK();
+  if (haveTime) {
+    st.hh = t.tm_hour; st.mm = t.tm_min; st.wday = t.tm_wday; st.mday = t.tm_mday; st.mon = t.tm_mon;
+  }
+  if (sleepEnd) {
+    int32_t left = (int32_t)(sleepEnd - now);
+    if (left <= 0) {
+      sleepEnd = 0;
+      st.sleepMinutesLeft = -1;
+      sendCmd(CMD_PAUSE);
+      st.playing = false;
+      toast("Gute Nacht", 3000);
+    } else {
+      st.sleepMinutesLeft = (left + 59999) / 60000;
+    }
+  }
+  bool music = st.hasTrack && st.playing;
+  if (music || st.screen != ui::Screen::Player) lastMusic = now;
+  int sbMin = STANDBY_MIN[cfg.standby];
+  bool idle = sbMin > 0 && now - lastMusic > (uint32_t)sbMin * 60000 && now - lastInput > (uint32_t)sbMin * 60000 &&
+              st.overlay == ui::Overlay::None;
+  if (music) st.standby = false;
+  else if (idle) st.standby = true;
+  st.design = cfg.design;
+  st.showViz = cfg.viz;
+  UI_UNLOCK();
+
+  static uint8_t shown = 0;
+  uint8_t want = BRIGHT_LEVELS[cfg.bright];
+  if (st.standby) want = min<uint8_t>(want, 22);
+  if (want != shown) { lcd.setBrightness(want); shown = want; }
+}
+
+// ---- Setup / Loop -----------------------------------------------------------------------------
 static void showMessage(const char* l1, const char* l2) {
   UI_LOCK();
   st.screen = ui::Screen::Message;
@@ -440,9 +785,15 @@ void setup() {
   pinMode(PIN_BUTTON_2, INPUT_PULLUP);
   Serial.begin(115200);
 
+  uiMutex = xSemaphoreCreateMutex();
+  webMutex = xSemaphoreCreateMutex();
+  cmdQueue = xQueueCreate(12, sizeof(Cmd));
+  prefs.begin("spotify", false);
+  loadSettings();
+
   lcd.init();
-  lcd.setRotation(SCREEN_ROTATION);
-  lcd.setBrightness(brightness);
+  applyRotation();
+  lcd.setBrightness(BRIGHT_LEVELS[cfg.bright]);
   spr.setColorDepth(16);
   spr.setPsram(true);
   if (!spr.createSprite(lcd.width(), lcd.height())) {
@@ -450,18 +801,14 @@ void setup() {
     spr.createSprite(lcd.width(), lcd.height());
   }
 
-  uiMutex = xSemaphoreCreateMutex();
-  webMutex = xSemaphoreCreateMutex();
-  cmdQueue = xQueueCreate(8, sizeof(Cmd));
-  prefs.begin("spotify", false);
-
-  // Rechte Taste beim Start gehalten -> alles zuruecksetzen
   if (digitalRead(PIN_BUTTON_2) == LOW) {
     showMessage("Zurücksetzen?", "Taste 3 Sekunden halten");
     uint32_t t0 = millis();
     while (digitalRead(PIN_BUTTON_2) == LOW && millis() - t0 < 3000) { frame(); delay(16); }
     if (millis() - t0 >= 3000) {
       prefs.clear();
+      loadSettings();
+      applyRotation();
       showMessage("Einstellungen gelöscht", "Taste loslassen");
       while (digitalRead(PIN_BUTTON_2) == LOW) { frame(); delay(16); }
     }
@@ -485,28 +832,25 @@ void setup() {
     } else {
       WiFi.setSleep(false);
       ipText = WiFi.localIP().toString();
+      configTzTime(TIMEZONE, "pool.ntp.org", "time.google.com");
       MDNS.begin("spotify-display");
       setupStaWeb();
       showMessage("Verbunden", ipText.c_str());
       xTaskCreatePinnedToCore(netTask, "net", 12288, nullptr, 1, nullptr, 0);
     }
   }
-  lastInput = millis();
+  lastInput = lastMusic = millis();
 }
 
 void loop() {
   static uint32_t lastFrame = 0;
-  static uint8_t shownBrightness = 0;
   server.handleClient();
   if (apMode) dns.processNextRequest();
 
-  if (st.screen == ui::Screen::Player) handleButtons();
-
-  // Nach 5 Minuten ohne Musik und ohne Tastendruck dunkler werden
-  bool idle = (!st.hasTrack || !st.playing) && millis() - lastInput > 300000;
-  uint8_t want = idle ? 12 : brightness;
-  if (st.playing) lastInput = millis();
-  if (want != shownBrightness) { lcd.setBrightness(want); shownBrightness = want; }
+  if (st.screen == ui::Screen::Player) {
+    handleEvents();
+    updateTimeAndStandby();
+  }
 
   if (millis() - lastFrame < 30) { delay(1); return; }
   lastFrame = millis();

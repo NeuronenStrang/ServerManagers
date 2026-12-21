@@ -1,28 +1,59 @@
 # Spotify-Player für LilyGO T-Display-S3
 
-Zeigt an, was gerade auf Spotify läuft: Albumcover, Titel, Künstler, Album,
-Gerät, Fortschritt und eine Equalizer-Animation. Mit den zwei Tasten steuerst
-du die Wiedergabe. Kein Umbau nötig.
+Zeigt den laufenden Spotify-Titel mit Cover, Künstler, Fortschritt und dem
+nächsten Titel der Warteschlange. Über ein Menü steuerst du alles mit nur zwei
+Tasten: Lieblingssong speichern, Lautstärke, Gerät wechseln, Zufall,
+Wiederholen, Sleep-Timer, 4 Designs und Einstellungen.
 
 ![Vorschau](preview.png)
 
-> **Voraussetzung:** Spotify **Premium**. Seit Februar 2026 funktionieren
-> selbst angelegte Spotify-Apps nur, wenn der Besitzer Premium hat.
-
 ## Tasten
+
+**Im Player**
 
 | Aktion | Taste |
 |---|---|
-| Vorheriger Titel | links kurz |
-| Nächster Titel | rechts kurz |
-| Zurückspulen | links halten (wird schneller, je länger du hältst) |
-| Vorspulen | rechts halten |
+| vorheriger / nächster Titel | links / rechts kurz |
+| zurück- / vorspulen | links / rechts halten |
 | Play / Pause | beide kurz zusammen |
-| Helligkeit | beide 2 Sekunden halten |
+| **Menü öffnen** | **beide ca. 1 Sekunde halten** |
 | Alles zurücksetzen | rechte Taste beim Einschalten 3 Sekunden halten |
 
-Nach 5 Minuten ohne Musik wird das Display dunkel. Ein Tastendruck oder
-Musik weckt es wieder.
+**Im Menü**
+
+| Aktion | Taste |
+|---|---|
+| nächster Eintrag | links kurz |
+| auswählen / umschalten | rechts kurz |
+| zurück | links halten |
+| Menü schließen | beide kurz |
+
+In der Lautstärke-Anzeige: links leiser, rechts lauter (halten = schnell).
+
+## Menü
+
+| Eintrag | Was es macht |
+|---|---|
+| Lieblingssong | aktuellen Song in „Lieblingssongs“ speichern oder entfernen (♥) |
+| Lautstärke | Lautstärke des Spotify-Geräts |
+| Gerät wechseln | Liste deiner Spotify-Geräte, Musik dorthin übertragen |
+| Warteschlange | die nächsten Titel anzeigen |
+| Zufallswiedergabe | an / aus |
+| Wiederholen | aus / Playlist / Song |
+| Sleep-Timer | 15, 30, 45, 60, 90 min, danach wird pausiert |
+| Design | Klassisch, Ambient (unscharfes Cover), Vinyl (drehende Platte), Uhr |
+| Equalizer-Animation | Deko-Animation an/aus (kein echtes Signal, das liefert Spotify nicht) |
+| Helligkeit | 100 / 60 / 35 / 15 % |
+| Uhr bei Pause | nach 2, 5, 15 min ohne Musik Uhr anzeigen und abdunkeln, oder nie |
+| Bild drehen | für Gehäuse oder Kabel auf der anderen Seite, Tasten tauschen mit |
+| Info | IP-Adresse, WLAN-Stärke, Speicher, Laufzeit |
+
+Die Einstellungen bleiben auch nach dem Ausschalten gespeichert. Die Uhrzeit
+kommt automatisch aus dem Internet (deutsche Zeitzone).
+
+**Lieblingssongs:** Wer vor Version 2.0 angemeldet war, muss sich einmal auf der
+Webseite des Displays abmelden und neu anmelden, damit Spotify die Like-Funktion
+erlaubt.
 
 ## 1. Flashen (im Browser, Chrome oder Edge)
 
