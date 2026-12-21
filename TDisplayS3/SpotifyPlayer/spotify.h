@@ -1,0 +1,324 @@
+// Spotify Web API Client: Login per PKCE (ohne Client Secret), Token-Erneuerung,
+// Player-Status abfragen, Steuerbefehle und Albumcover laden.
+#pragma once
+
+#include <Arduino.h>
+#include <HTTPClient.h>
+#include <NetworkClientSecure.h>
+#include <ArduinoJson.h>
+#include <Preferences.h>
+#include <esp_random.h>
+#include <mbedtls/sha256.h>
+#include "ca_bundle.h"
+
+static const char* SPOTIFY_REDIRECT_URI = "http://127.0.0.1:8888/callback";
+static const char* SPOTIFY_SCOPES =
+    "user-read-playback-state user-modify-playback-state user-read-currently-playing";
+
+struct PlayerInfo {
+  bool hasTrack = false;
+  bool playing = false;
+  bool isEpisode = false;
+  String id, title, artist, album, device, coverUrl;
+  uint32_t durationMs = 0, progressMs = 0;
+  int volume = -1;
+  int coverWidth = 0;
+};
+
+class SpotifyClient {
+public:
+  // Ergebnis-Codes fuer Befehle
+  static constexpr int OK = 0, NO_DEVICE = 1, PREMIUM = 2, NET_ERROR = 3, AUTH = 4;
+
+  void begin(Preferences* prefs) {
+    _prefs = prefs;
+    _clientId = prefs->getString("cid", "");
+    _refreshToken = prefs->getString("rt", "");
+    _verifier = prefs->getString("ver", "");
+    _api.setCACertBundle(CA_BUNDLE, CA_BUNDLE_SIZE);
+    _img.setCACertBundle(CA_BUNDLE, CA_BUNDLE_SIZE);
+    _acc.setCACertBundle(CA_BUNDLE, CA_BUNDLE_SIZE);
+  }
+
+  const String& clientId() const { return _clientId; }
+  bool hasClientId() const { return _clientId.length() > 0; }
+  bool loggedIn() const { return _refreshToken.length() > 0; }
+  const String& lastError() const { return _lastError; }
+
+  void setClientId(const String& id) {
+    _clientId = id;
+    _clientId.trim();
+    _prefs->putString("cid", _clientId);
+    logout();
+  }
+
+  void logout() {
+    _refreshToken = "";
+    _accessToken = "";
+    _prefs->remove("rt");
+  }
+
+  // Erzeugt den Anmelde-Link (PKCE). Der Verifier wird gespeichert, damit ein
+  // Neustart zwischen Login und Code-Eingabe nichts kaputt macht.
+  String makeAuthUrl() {
+    if (_verifier.length() < 43) {
+      _verifier = randomString(64);
+      _prefs->putString("ver", _verifier);
+    }
+    uint8_t hash[32];
+    mbedtls_sha256((const unsigned char*)_verifier.c_str(), _verifier.length(), hash, 0);
+    String url = "https://accounts.spotify.com/authorize?response_type=code";
+    url += "&client_id=" + urlEncode(_clientId);
+    url += "&redirect_uri=" + urlEncode(SPOTIFY_REDIRECT_URI);
+    url += "&scope=" + urlEncode(SPOTIFY_SCOPES);
+    url += "&code_challenge_method=S256&code_challenge=" + base64url(hash, 32);
+    return url;
+  }
+
+  // Nimmt die komplette Adresse nach dem Login (oder nur den Code) entgegen.
+  bool exchangeCode(String input) {
+    input.trim();
+    String code = input;
+    int i = input.indexOf("code=");
+    if (i >= 0) {
+      code = input.substring(i + 5);
+      int amp = code.indexOf('&');
+      if (amp >= 0) code = code.substring(0, amp);
+    }
+    if (input.indexOf("error=") >= 0) {
+      _lastError = "Spotify hat die Anmeldung abgelehnt (" + input.substring(input.indexOf("error=") + 6) + ")";
+      return false;
+    }
+    if (code.length() < 20) {
+      _lastError = "In der eingefügten Adresse wurde kein Code gefunden.";
+      return false;
+    }
+    String body = "grant_type=authorization_code&code=" + urlEncode(code) +
+                  "&redirect_uri=" + urlEncode(SPOTIFY_REDIRECT_URI) +
+                  "&client_id=" + urlEncode(_clientId) +
+                  "&code_verifier=" + urlEncode(_verifier);
+    bool ok = tokenRequest(body);
+    if (ok) {
+      _verifier = "";           // fuer den naechsten Login einen neuen erzeugen
+      _prefs->remove("ver");
+    }
+    return ok;
+  }
+
+  // Liest den aktuellen Player-Zustand. Rueckgabe: HTTP-Code (200, 204, ...) oder <0.
+  int getPlayer(PlayerInfo& out) {
+    if (!ensureToken()) return 401;
+    HTTPClient http;
+    prepare(http, _api, "https://api.spotify.com/v1/me/player?market=from_token&additional_types=episode");
+    int code = http.GET();
+    if (code == 200) {
+      String body = http.getString();
+      http.end();
+      if (!parsePlayer(body, out)) return -2;
+    } else {
+      if (code == 429) _retryAfter = http.header("Retry-After").toInt();
+      http.end();
+      if (code == 401) _accessToken = "";
+      if (code == 204) out = PlayerInfo();
+    }
+    return code;
+  }
+
+  int retryAfterSeconds() const { return _retryAfter > 0 ? _retryAfter : 10; }
+
+  // method: "PUT"/"POST", path z.B. "/me/player/next"
+  int command(const char* method, const String& path) {
+    if (!ensureToken()) return AUTH;
+    HTTPClient http;
+    prepare(http, _api, "https://api.spotify.com/v1" + path);
+    http.addHeader("Content-Length", "0");
+    int code = http.sendRequest(method, (uint8_t*)nullptr, 0);
+    http.end();
+    if (code >= 200 && code < 300) return OK;
+    if (code == 401) { _accessToken = ""; return AUTH; }
+    if (code == 403) return PREMIUM;
+    if (code == 404) return NO_DEVICE;
+    return NET_ERROR;
+  }
+
+  // Laedt ein Bild komplett in den Speicher (PSRAM). Aufrufer gibt mit free() frei.
+  bool download(const String& url, uint8_t*& buf, size_t& len) {
+    buf = nullptr;
+    len = 0;
+    HTTPClient http;
+    http.setReuse(true);
+    http.setTimeout(8000);
+    if (!http.begin(_img, url)) return false;
+    int code = http.GET();
+    if (code != 200) { http.end(); return false; }
+    int size = http.getSize();
+    size_t cap = size > 0 ? size : 300 * 1024;
+    buf = (uint8_t*)ps_malloc(cap);
+    if (!buf) { http.end(); return false; }
+    NetworkClient* stream = http.getStreamPtr();
+    uint32_t t0 = millis();
+    while (http.connected() && len < cap && (size < 0 || (int)len < size) && millis() - t0 < 8000) {
+      size_t avail = stream->available();
+      if (avail) len += stream->readBytes(buf + len, min(avail, cap - len));
+      else delay(2);
+    }
+    http.end();
+    if (len == 0 || (size > 0 && (int)len != size)) { free(buf); buf = nullptr; return false; }
+    return true;
+  }
+
+private:
+  void prepare(HTTPClient& http, NetworkClientSecure& client, const String& url) {
+    http.setReuse(true);
+    http.setTimeout(6000);
+    http.setConnectTimeout(6000);
+    http.begin(client, url);
+    http.addHeader("Authorization", "Bearer " + _accessToken);
+    static const char* keys[] = {"Retry-After"};
+    http.collectHeaders(keys, 1);
+  }
+
+  bool ensureToken() {
+    if (!loggedIn()) return false;
+    if (_accessToken.length() && (int32_t)(_tokenExpires - millis()) > 60000) return true;
+    String body = "grant_type=refresh_token&refresh_token=" + urlEncode(_refreshToken) +
+                  "&client_id=" + urlEncode(_clientId);
+    return tokenRequest(body);
+  }
+
+  bool tokenRequest(const String& body) {
+    HTTPClient http;
+    http.setTimeout(8000);
+    http.begin(_acc, "https://accounts.spotify.com/api/token");
+    http.addHeader("Content-Type", "application/x-www-form-urlencoded");
+    int code = http.POST(body);
+    String resp = code > 0 ? http.getString() : String();
+    http.end();
+
+    JsonDocument doc;
+    if (code <= 0 || deserializeJson(doc, resp)) {
+      _lastError = "Keine Verbindung zu Spotify (" + String(code) + ")";
+      return false;
+    }
+    if (code != 200) {
+      String err = doc["error"] | "";
+      String desc = doc["error_description"] | "";
+      _lastError = "Spotify: " + err + (desc.length() ? " - " + desc : "");
+      // Ungueltiger Login -> neu anmelden lassen
+      if (err == "invalid_grant" || err == "invalid_client") logout();
+      return false;
+    }
+    _accessToken = doc["access_token"] | "";
+    _tokenExpires = millis() + (uint32_t)(doc["expires_in"] | 3600) * 1000;
+    String rt = doc["refresh_token"] | "";
+    if (rt.length() && rt != _refreshToken) {   // Spotify tauscht den Refresh-Token aus
+      _refreshToken = rt;
+      _prefs->putString("rt", rt);
+    }
+    _lastError = "";
+    return _accessToken.length() > 0;
+  }
+
+  static bool parsePlayer(const String& body, PlayerInfo& out) {
+    JsonDocument filter;
+    filter["is_playing"] = true;
+    filter["progress_ms"] = true;
+    filter["currently_playing_type"] = true;
+    filter["device"]["name"] = true;
+    filter["device"]["volume_percent"] = true;
+    filter["item"]["id"] = true;
+    filter["item"]["name"] = true;
+    filter["item"]["duration_ms"] = true;
+    filter["item"]["artists"][0]["name"] = true;
+    filter["item"]["album"]["name"] = true;
+    filter["item"]["album"]["images"][0]["url"] = true;
+    filter["item"]["album"]["images"][0]["width"] = true;
+    filter["item"]["show"]["name"] = true;
+    filter["item"]["show"]["publisher"] = true;
+    filter["item"]["images"][0]["url"] = true;
+    filter["item"]["images"][0]["width"] = true;
+
+    JsonDocument doc;
+    if (deserializeJson(doc, body, DeserializationOption::Filter(filter))) return false;
+
+    out = PlayerInfo();
+    out.playing = doc["is_playing"] | false;
+    out.progressMs = doc["progress_ms"] | 0;
+    out.device = doc["device"]["name"] | "";
+    out.volume = doc["device"]["volume_percent"] | -1;
+    JsonObject item = doc["item"];
+    if (item.isNull()) return true;   // z.B. Werbung oder unbekannter Inhalt
+
+    out.hasTrack = true;
+    out.id = item["id"] | "";
+    out.title = item["name"] | "";
+    out.durationMs = item["duration_ms"] | 0;
+    out.isEpisode = String(doc["currently_playing_type"] | "") == "episode";
+
+    JsonArray images;
+    if (out.isEpisode) {
+      out.artist = item["show"]["publisher"] | "";
+      out.album = item["show"]["name"] | "";
+      images = item["images"];
+    } else {
+      int n = 0;
+      for (JsonObject a : item["artists"].as<JsonArray>()) {
+        if (n++ == 2) { out.artist += ", ..."; break; }
+        if (out.artist.length()) out.artist += ", ";
+        out.artist += a["name"] | "";
+      }
+      out.album = item["album"]["name"] | "";
+      images = item["album"]["images"];
+    }
+    // kleinstes Bild, das mindestens 150 px breit ist
+    int best = 1 << 30;
+    for (JsonObject img : images) {
+      int w = img["width"] | 0;
+      if (w >= 150 && w < best) { best = w; out.coverUrl = img["url"] | ""; out.coverWidth = w; }
+    }
+    if (out.coverUrl.isEmpty() && images.size()) {
+      out.coverUrl = images[0]["url"] | "";
+      out.coverWidth = images[0]["width"] | 0;
+    }
+    return true;
+  }
+
+  static String randomString(int n) {
+    static const char cs[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    String s;
+    for (int i = 0; i < n; i++) s += cs[esp_random() % (sizeof(cs) - 1)];
+    return s;
+  }
+
+  static String base64url(const uint8_t* d, size_t n) {
+    static const char t[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    String s;
+    for (size_t i = 0; i < n; i += 3) {
+      uint32_t v = d[i] << 16 | (i + 1 < n ? d[i + 1] << 8 : 0) | (i + 2 < n ? d[i + 2] : 0);
+      s += t[(v >> 18) & 63];
+      s += t[(v >> 12) & 63];
+      if (i + 1 < n) s += t[(v >> 6) & 63];
+      if (i + 2 < n) s += t[v & 63];
+    }
+    return s;
+  }
+
+public:
+  static String urlEncode(const String& in) {
+    String out;
+    const char* hex = "0123456789ABCDEF";
+    for (size_t i = 0; i < in.length(); i++) {
+      uint8_t c = in[i];
+      if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') out += (char)c;
+      else { out += '%'; out += hex[c >> 4]; out += hex[c & 15]; }
+    }
+    return out;
+  }
+
+private:
+  Preferences* _prefs = nullptr;
+  NetworkClientSecure _api, _img, _acc;
+  String _clientId, _refreshToken, _accessToken, _verifier, _lastError;
+  uint32_t _tokenExpires = 0;
+  int _retryAfter = 0;
+};
