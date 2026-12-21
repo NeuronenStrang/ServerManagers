@@ -35,6 +35,12 @@ Musik weckt es wieder.
 Wird das Board nicht gefunden: BOOT (linke Taste) gedrückt halten, kurz RST
 drücken, BOOT loslassen, nochmal *Connect*.
 
+### Update einspielen, ohne die Einstellungen zu verlieren
+
+Die ZIP enthält auch `SpotifyPlayer-update-0x10000.bin`. Diese Datei mit
+Flash Address **`0x10000`** flashen. Dann bleiben WLAN und Spotify-Login
+erhalten. (Die `merged`-Datei an `0x0` setzt alles zurück.)
+
 ## 2. WLAN einrichten
 
 1. Das Display zeigt einen QR-Code. Scanne ihn mit dem Handy oder verbinde
@@ -71,6 +77,7 @@ Anmeldung bleibt gespeichert.
 | „Kein aktives Spotify-Gerät“ | In Spotify auf Handy/PC einmal Play drücken |
 | „Nicht erlaubt (Premium nötig?)“ | Steuern geht nur mit Premium |
 | Anmeldung fehlgeschlagen | Redirect URI in der Spotify-App genau prüfen, dann nochmal „Mit Spotify anmelden“ |
+| „Keine Verbindung zu Spotify“ | Die Meldung enthält den genauen Fehler und den freien Speicher, bitte melden |
 | Display findet WLAN nicht | Es öffnet nach 25 s wieder das Einrichtungs-WLAN |
 
 ## Hinweise

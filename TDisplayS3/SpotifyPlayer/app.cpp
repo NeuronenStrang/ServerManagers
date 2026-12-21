@@ -266,6 +266,9 @@ static void setupStaWeb() {
     xSemaphoreTake(webMutex, portMAX_DELAY);
     String status = webStatus;
     xSemaphoreGive(webMutex);
+    if (spotify.unverified())
+      status += "<br><small class='warn'>Hinweis: Das Spotify-Zertifikat konnte nicht geprüft werden, "
+                "die Verbindung läuft deshalb ohne Zertifikatsprüfung.</small>";
     String authUrl = spotify.hasClientId() && !spotify.loggedIn() ? spotify.makeAuthUrl() : String();
     server.send(200, "text/html; charset=utf-8",
                 pageSpotify(spotify.clientId(), spotify.loggedIn(), authUrl, status, ipText));

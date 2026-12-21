@@ -8,8 +8,9 @@
 #include <ArduinoJson.h>
 #include <Preferences.h>
 #include <esp_random.h>
+#include <esp_heap_caps.h>
 #include <mbedtls/sha256.h>
-#include "ca_bundle.h"
+#include "root_cas.h"
 
 static const char* SPOTIFY_REDIRECT_URI = "http://127.0.0.1:8888/callback";
 static const char* SPOTIFY_SCOPES =
@@ -35,10 +36,16 @@ public:
     _clientId = prefs->getString("cid", "");
     _refreshToken = prefs->getString("rt", "");
     _verifier = prefs->getString("ver", "");
-    _api.setCACertBundle(CA_BUNDLE, CA_BUNDLE_SIZE);
-    _img.setCACertBundle(CA_BUNDLE, CA_BUNDLE_SIZE);
-    _acc.setCACertBundle(CA_BUNDLE, CA_BUNDLE_SIZE);
+    _api.setCACert(SPOTIFY_ROOT_CAS);
+    _acc.setCACert(SPOTIFY_ROOT_CAS);
+    _img.setInsecure();   // Albumcover sind oeffentlich, hier wird nichts Geheimes uebertragen
+    _api.setHandshakeTimeout(15);
+    _acc.setHandshakeTimeout(15);
+    _img.setHandshakeTimeout(15);
   }
+
+  // true, wenn ein Zertifikat nicht geprueft werden konnte und ohne Pruefung verbunden wird
+  bool unverified() const { return _unverified; }
 
   const String& clientId() const { return _clientId; }
   bool hasClientId() const { return _clientId.length() > 0; }
@@ -111,6 +118,12 @@ public:
     HTTPClient http;
     prepare(http, _api, "https://api.spotify.com/v1/me/player?market=from_token&additional_types=episode");
     int code = http.GET();
+    if (code <= 0) {
+      http.end();
+      if (!handleTlsError(_api)) return code;
+      prepare(http, _api, "https://api.spotify.com/v1/me/player?market=from_token&additional_types=episode");
+      code = http.GET();
+    }
     if (code == 200) {
       String body = http.getString();
       http.end();
@@ -134,6 +147,12 @@ public:
     http.addHeader("Content-Length", "0");
     int code = http.sendRequest(method, (uint8_t*)nullptr, 0);
     http.end();
+    if (code <= 0 && handleTlsError(_api)) {
+      prepare(http, _api, "https://api.spotify.com/v1" + path);
+      http.addHeader("Content-Length", "0");
+      code = http.sendRequest(method, (uint8_t*)nullptr, 0);
+      http.end();
+    }
     if (code >= 200 && code < 300) return OK;
     if (code == 401) { _accessToken = ""; return AUTH; }
     if (code == 403) return PREMIUM;
@@ -168,6 +187,21 @@ public:
   }
 
 private:
+  // Merkt sich den TLS-Fehler. Bei einem Zertifikatsproblem wird auf eine
+  // ungepruefte Verbindung umgeschaltet. Rueckgabe: true = nochmal versuchen.
+  bool handleTlsError(NetworkClientSecure& c) {
+    char buf[96] = {0};
+    int err = c.lastError(buf, sizeof(buf));
+    _tlsError = String(buf) + " (" + String(err) + ")";
+    Serial.printf("TLS-Fehler: %s\n", _tlsError.c_str());
+    if (err == -0x2700 /* MBEDTLS_ERR_X509_CERT_VERIFY_FAILED */) {
+      c.setInsecure();
+      _unverified = true;
+      return true;
+    }
+    return err != 0;   // anderer TLS-Fehler: einmal neu versuchen
+  }
+
   void prepare(HTTPClient& http, NetworkClientSecure& client, const String& url) {
     http.setReuse(true);
     http.setTimeout(6000);
@@ -187,17 +221,26 @@ private:
   }
 
   bool tokenRequest(const String& body) {
-    HTTPClient http;
-    http.setTimeout(8000);
-    http.begin(_acc, "https://accounts.spotify.com/api/token");
-    http.addHeader("Content-Type", "application/x-www-form-urlencoded");
-    int code = http.POST(body);
-    String resp = code > 0 ? http.getString() : String();
-    http.end();
+    int code = -1;
+    String resp;
+    for (int attempt = 0; attempt < 3; attempt++) {
+      HTTPClient http;
+      http.setTimeout(10000);
+      http.setConnectTimeout(10000);
+      http.begin(_acc, "https://accounts.spotify.com/api/token");
+      http.addHeader("Content-Type", "application/x-www-form-urlencoded");
+      code = http.POST(body);
+      resp = code > 0 ? http.getString() : String();
+      http.end();
+      if (code > 0 || !handleTlsError(_acc)) break;
+    }
 
     JsonDocument doc;
     if (code <= 0 || deserializeJson(doc, resp)) {
       _lastError = "Keine Verbindung zu Spotify (" + String(code) + ")";
+      if (_tlsError.length()) _lastError += ": " + _tlsError;
+      _lastError += " [RAM frei: " + String(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024) +
+                    " KB, groesster Block: " + String(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) / 1024) + " KB]";
       return false;
     }
     if (code != 200) {
@@ -320,5 +363,7 @@ private:
   NetworkClientSecure _api, _img, _acc;
   String _clientId, _refreshToken, _accessToken, _verifier, _lastError;
   uint32_t _tokenExpires = 0;
+  String _tlsError;
+  bool _unverified = false;
   int _retryAfter = 0;
 };
