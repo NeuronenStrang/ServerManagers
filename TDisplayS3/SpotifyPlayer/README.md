@@ -43,9 +43,10 @@ In der Lautstärke-Anzeige: links leiser, rechts lauter (halten = schnell).
 | Sleep-Timer | 15, 30, 45, 60, 90 min, danach wird pausiert |
 | Design | Klassisch, Ambient (unscharfes Cover), Vinyl (drehende Platte), Uhr |
 | Equalizer-Animation | Deko-Animation an/aus (kein echtes Signal, das liefert Spotify nicht) |
-| Helligkeit | 100 / 60 / 35 / 15 % |
+| Helligkeit | 100 / 75 / 50 / 25 / 5 %, wechselt sanft |
 | Uhr bei Pause | nach 2, 5, 15 min ohne Musik Uhr anzeigen und abdunkeln, oder nie |
 | Bild drehen | für Gehäuse oder Kabel auf der anderen Seite, Tasten tauschen mit |
+| Update per WLAN | gibt für 10 Minuten das Update über die Webseite frei |
 | Info | IP-Adresse, WLAN-Stärke, Speicher, Laufzeit |
 
 Die Einstellungen bleiben auch nach dem Ausschalten gespeichert. Die Uhrzeit
@@ -68,8 +69,26 @@ drücken, BOOT loslassen, nochmal *Connect*.
 
 ### Update einspielen, ohne die Einstellungen zu verlieren
 
-Die ZIP enthält auch `SpotifyPlayer-update-0x10000.bin`. Diese Datei mit
-Flash Address **`0x10000`** flashen. Dann bleiben WLAN und Spotify-Login
+**Am einfachsten ab Version 2.1: per WLAN, ohne Kabel**
+
+1. Am Display: beide Tasten halten → Menü → „Update per WLAN“ → rechte Taste.
+2. Am PC `http://<IP des Displays>/update` öffnen (die Adresse steht kurz auf dem Display).
+3. `SpotifyPlayer-update-0x10000.bin` auswählen → **Installieren**. Das Display startet neu.
+
+WLAN und Spotify-Login bleiben erhalten. Aus Sicherheitsgründen geht das nur
+10 Minuten nach der Freigabe am Display.
+
+**Per Kabel im Browser (esptool-js)**
+
+Zwei Dateien in einer Runde flashen (mit „Add File“ eine zweite Zeile anlegen):
+
+| Flash Address | Datei |
+|---|---|
+| `0xe000` | `boot_app0-0xe000.bin` |
+| `0x10000` | `SpotifyPlayer-update-0x10000.bin` |
+
+Die erste Datei sorgt dafür, dass das Board die neue Version startet, auch wenn
+vorher schon einmal per WLAN aktualisiert wurde. WLAN und Spotify-Login bleiben
 erhalten. (Die `merged`-Datei an `0x0` setzt alles zurück.)
 
 ## 2. WLAN einrichten

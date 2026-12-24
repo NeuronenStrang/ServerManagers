@@ -29,6 +29,7 @@ struct PlayerInfo {
   bool shuffle = false;
   int repeat = 0;   // 0 aus, 1 Playlist/Album, 2 Song
   int coverWidth = 0;
+  String coverUrlAlt;
   String uri() const { return String(isEpisode ? "spotify:episode:" : "spotify:track:") + id; }
 };
 
@@ -39,6 +40,38 @@ struct DeviceInfo {
 
 struct QueueItem {
   String title, artist;
+};
+
+// Sammelt eine HTTP-Antwort in einem wachsenden PSRAM-Puffer.
+struct PsramSink : public Stream {
+  uint8_t* buf = nullptr;
+  size_t len = 0, cap = 0;
+  bool failed = false;
+  static constexpr size_t LIMIT = 900 * 1024;
+  explicit PsramSink(int expected) { if (expected > 0 && (size_t)expected <= LIMIT) reserve(expected); }
+  bool reserve(size_t want) {
+    if (want <= cap) return true;
+    if (want > LIMIT) return false;
+    size_t c = cap ? cap : 64 * 1024;
+    while (c < want) c *= 2;
+    if (c > LIMIT) c = LIMIT;
+    uint8_t* nb = (uint8_t*)ps_realloc(buf, c);
+    if (!nb) return false;
+    buf = nb;
+    cap = c;
+    return true;
+  }
+  size_t write(const uint8_t* data, size_t n) override {
+    if (failed || !reserve(len + n)) { failed = true; return 0; }
+    memcpy(buf + len, data, n);
+    len += n;
+    return n;
+  }
+  size_t write(uint8_t b) override { return write(&b, 1); }
+  int available() override { return 0; }
+  int read() override { return -1; }
+  int peek() override { return -1; }
+  void flush() override {}
 };
 
 class SpotifyClient {
@@ -251,6 +284,8 @@ public:
   }
 
   // Laedt ein Bild komplett in den Speicher (PSRAM). Aufrufer gibt mit free() frei.
+  // Laedt ein Bild komplett in den PSRAM. writeToStream versteht auch
+  // "chunked" Antworten; danach wird geprueft, ob das JPEG vollstaendig ist.
   bool download(const String& url, uint8_t*& buf, size_t& len) {
     buf = nullptr;
     len = 0;
@@ -260,19 +295,18 @@ public:
     if (!http.begin(_img, url)) return false;
     int code = http.GET();
     if (code != 200) { http.end(); return false; }
-    int size = http.getSize();
-    size_t cap = size > 0 ? size : 300 * 1024;
-    buf = (uint8_t*)ps_malloc(cap);
-    if (!buf) { http.end(); return false; }
-    NetworkClient* stream = http.getStreamPtr();
-    uint32_t t0 = millis();
-    while (http.connected() && len < cap && (size < 0 || (int)len < size) && millis() - t0 < 8000) {
-      size_t avail = stream->available();
-      if (avail) len += stream->readBytes(buf + len, min(avail, cap - len));
-      else delay(2);
-    }
+    PsramSink sink(http.getSize());
+    int n = http.writeToStream(&sink);
     http.end();
-    if (len == 0 || (size > 0 && (int)len != size)) { free(buf); buf = nullptr; return false; }
+    if (n <= 0 || sink.failed || !sink.buf || sink.len < 64) { free(sink.buf); return false; }
+    // Ein vollstaendiges JPEG beginnt mit FF D8 und endet mit FF D9
+    bool complete = sink.buf[0] == 0xFF && sink.buf[1] == 0xD8;
+    bool end = false;
+    for (size_t i = sink.len - 2; complete && i + 16 > sink.len && i > 2; i--)
+      if (sink.buf[i] == 0xFF && sink.buf[i + 1] == 0xD9) { end = true; break; }
+    if (!complete || !end) { free(sink.buf); return false; }
+    buf = sink.buf;
+    len = sink.len;
     return true;
   }
 
@@ -436,6 +470,11 @@ private:
     if (out.coverUrl.isEmpty() && images.size()) {
       out.coverUrl = images[0]["url"] | "";
       out.coverWidth = images[0]["width"] | 0;
+    }
+    // Ersatz, falls sich das erste Bild nicht dekodieren laesst (andere Groesse)
+    for (JsonObject img : images) {
+      String u = img["url"] | "";
+      if (u.length() && u != out.coverUrl) { out.coverUrlAlt = u; break; }
     }
     return true;
   }

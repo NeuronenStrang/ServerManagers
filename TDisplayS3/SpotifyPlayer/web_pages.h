@@ -96,3 +96,25 @@ static String pageSpotify(const String& clientId, bool loggedIn, const String& a
   p += FPSTR(PAGE_FOOT);
   return p;
 }
+
+// Update per WLAN: neue Firmware-Datei hochladen
+inline String pageUpdate(bool allowed, const char* version) {
+  String s = FPSTR(PAGE_HEAD);
+  s += "<h1>Spotify Display</h1><div class='card'><h2>Update per WLAN</h2>";
+  s += "<p>Installierte Version: <b>" + String(version) + "</b></p>";
+  if (!allowed) {
+    s += "<p class='warn'>Zuerst am Display freigeben: beide Tasten halten → Menü → "
+         "„Update per WLAN“ → rechte Taste. Danach diese Seite neu laden.</p>";
+  } else {
+    s += "<p>Wähle die Datei <b>SpotifyPlayer-update-0x10000.bin</b> und klicke auf Installieren. "
+         "WLAN und Spotify-Login bleiben erhalten.</p>"
+         "<form method='POST' action='/update' enctype='multipart/form-data' "
+         "onsubmit=\"this.querySelector('button').disabled=true;this.querySelector('button').innerText='Lädt hoch…'\">"
+         "<input type='file' name='fw' accept='.bin' required><br><br>"
+         "<button type='submit'>Installieren</button></form>";
+  }
+  s += "</div><p><a href='/'>Zurück</a></p>";
+  s += FPSTR(PAGE_FOOT);
+  return s;
+}
+

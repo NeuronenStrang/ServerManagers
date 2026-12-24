@@ -9,11 +9,56 @@
 #define PIN_BUTTON_1    0   // BOOT button (left)
 #define PIN_BUTTON_2   14   // KEY button (right)
 #define PIN_BAT_VOLT    4   // battery voltage through a 1:2 divider
+#define PIN_LCD_BL     38   // backlight driver enable
+
+// Backlight: the T-Display-S3 uses an AW9364 LED driver with 16 brightness
+// levels, set by counting short low pulses on its enable pin. PWM must not be
+// used: every PWM edge counts as a step, so the brightness ends up random.
+class Backlight {
+  uint8_t _level = 0;   // 0 = off, 1..16
+  portMUX_TYPE _mux = portMUX_INITIALIZER_UNLOCKED;
+
+public:
+  static constexpr uint8_t MAX = 16;
+
+  void begin() {
+    pinMode(PIN_LCD_BL, OUTPUT);
+    digitalWrite(PIN_LCD_BL, LOW);   // >2.5 ms low resets the driver
+    delay(4);
+    _level = 0;
+  }
+  uint8_t level() const { return _level; }
+
+  void set(uint8_t value) {
+    if (value > MAX) value = MAX;
+    if (value == _level) return;
+    if (value == 0) {
+      digitalWrite(PIN_LCD_BL, LOW);
+      delay(4);
+      _level = 0;
+      return;
+    }
+    if (_level == 0) {               // switching on starts at the brightest level
+      digitalWrite(PIN_LCD_BL, HIGH);
+      delayMicroseconds(40);
+      _level = MAX;
+    }
+    int pulses = (MAX + _level - value) % MAX;   // each pulse: one level darker, 1 wraps to 16
+    for (int i = 0; i < pulses; i++) {
+      portENTER_CRITICAL(&_mux);
+      digitalWrite(PIN_LCD_BL, LOW);
+      delayMicroseconds(1);
+      digitalWrite(PIN_LCD_BL, HIGH);
+      portEXIT_CRITICAL(&_mux);
+      delayMicroseconds(1);
+    }
+    _level = value;
+  }
+};
 
 class LGFX_TDisplayS3 : public lgfx::LGFX_Device {
   lgfx::Panel_ST7789  _panel;
   lgfx::Bus_Parallel8 _bus;
-  lgfx::Light_PWM     _light;
 
 public:
   LGFX_TDisplayS3() {
@@ -52,15 +97,6 @@ public:
       cfg.dlen_16bit = false;
       cfg.bus_shared = false;
       _panel.config(cfg);
-    }
-    {
-      auto cfg = _light.config();
-      cfg.pin_bl = 38;
-      cfg.invert = false;
-      cfg.freq   = 22000;
-      cfg.pwm_channel = 7;
-      _light.config(cfg);
-      _panel.setLight(&_light);
     }
     setPanel(&_panel);
   }

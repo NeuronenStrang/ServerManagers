@@ -16,16 +16,18 @@
 #include <ESPmDNS.h>
 #include <Preferences.h>
 #include <time.h>
+#include <Update.h>
 #include "board.h"
 #include "player_ui.h"
 #include "spotify.h"
 #include "web_pages.h"
 
-static const char* FW_VERSION = "2.0";
+static const char* FW_VERSION = "2.1";
 static const char* AP_NAME = "Spotify-Display";
 static const char* TIMEZONE = "CET-1CEST,M3.5.0,M10.5.0/3";   // Deutschland
 
 static LGFX_TDisplayS3 lcd;
+static Backlight backlight;
 static LGFX_Sprite spr(&lcd);
 static Preferences prefs;
 static SpotifyClient spotify;
@@ -49,6 +51,8 @@ static String pendingCode, pendingClientId, webStatus;
 static bool pendingLogout = false;
 
 static bool apMode = false;
+static volatile bool otaActive = false;
+static uint32_t otaAllowedUntil = 0;   // Update per WLAN nur kurz nach Freigabe im Menue
 static String ipText;
 static std::vector<DeviceInfo> devices;   // geschuetzt durch uiMutex
 
@@ -56,8 +60,10 @@ static std::vector<DeviceInfo> devices;   // geschuetzt durch uiMutex
 struct Settings {
   uint8_t design = ui::D_CLASSIC, viz = 0, bright = 0, standby = 1, rotate = 0;
 } cfg;
-static const uint8_t BRIGHT_LEVELS[] = {255, 160, 90, 40};
-static const char* BRIGHT_NAMES[] = {"100 %", "60 %", "35 %", "15 %"};
+static const uint8_t BRIGHT_LEVELS[] = {16, 12, 8, 4, 1};   // Stufen des LED-Treibers (1..16)
+static const char* BRIGHT_NAMES[] = {"100 %", "75 %", "50 %", "25 %", "5 %"};
+static const int BRIGHT_COUNT = 5;
+static uint8_t brightTarget = 0;   // gewuenschte Stufe, wird sanft angefahren
 static const int STANDBY_MIN[] = {2, 5, 15, 0};
 static const char* STANDBY_NAMES[] = {"nach 2 min", "nach 5 min", "nach 15 min", "nie"};
 static const int SLEEP_STEPS[] = {0, 15, 30, 45, 60, 90};
@@ -67,7 +73,7 @@ static const char* REPEAT_NAMES[] = {"aus", "Playlist", "Song"};
 static void loadSettings() {
   cfg.design = prefs.getUChar("design", ui::D_CLASSIC) % ui::D_COUNT;
   cfg.viz = prefs.getUChar("viz", 0);
-  cfg.bright = prefs.getUChar("bright", 0) % 4;
+  cfg.bright = prefs.getUChar("bright", 0) % BRIGHT_COUNT;
   cfg.standby = prefs.getUChar("standby", 1) % 4;
   cfg.rotate = prefs.getUChar("rot", 0) % 2;
 }
@@ -83,6 +89,8 @@ static void saveSettings() {
 // der naechste Abruf die sofort angezeigte Aenderung nicht.
 static volatile uint32_t volTouched = 0, modeTouched = 0, likeTouched = 0;
 static uint32_t sleepEnd = 0;   // 0 = aus
+
+static void frame();
 
 static void toast(const char* msg, uint32_t ms = 2200) {
   st.toast = msg;
@@ -108,21 +116,52 @@ static uint16_t accentFromCover(LGFX_Sprite* c) {
   return ui::rgb(min(255.0f, r * k), min(255.0f, g * k), min(255.0f, b * k));
 }
 
-static void loadCover(const String& url, int width) {
+// Liest Breite/Hoehe aus dem JPEG-Header; progressive JPEGs kann der Decoder nicht.
+static bool jpegInfo(const uint8_t* b, size_t len, int& w, int& h, bool& progressive) {
+  size_t i = 2;
+  while (i + 9 < len) {
+    if (b[i] != 0xFF) { i++; continue; }
+    uint8_t m = b[i + 1];
+    if (m == 0xFF) { i++; continue; }
+    if (m == 0x01 || (m >= 0xD0 && m <= 0xD8)) { i += 2; continue; }
+    size_t seg = (b[i + 2] << 8) | b[i + 3];
+    if (m >= 0xC0 && m <= 0xCF && m != 0xC4 && m != 0xC8 && m != 0xCC) {
+      h = (b[i + 5] << 8) | b[i + 6];
+      w = (b[i + 7] << 8) | b[i + 8];
+      progressive = m == 0xC2 || m == 0xC6 || m == 0xCA || m == 0xCE;
+      return w > 0 && h > 0;
+    }
+    i += 2 + seg;
+  }
+  return false;
+}
+
+// Laedt ein Cover und dekodiert es auf 150x150. Rueckgabe false = nochmal versuchen.
+static bool decodeCover(const String& url, LGFX_Sprite*& out) {
   uint8_t* buf;
   size_t len;
-  LGFX_Sprite* sp = nullptr;
-  uint16_t accent = ui::C_GREEN;
-  if (url.length() && spotify.download(url, buf, len)) {
-    sp = ui::newSprite(150, 150);
-    if (sp) {
+  out = nullptr;
+  if (!url.length() || !spotify.download(url, buf, len)) return false;
+  int w = 0, h = 0;
+  bool progressive = false;
+  bool ok = jpegInfo(buf, len, w, h, progressive) && !progressive;
+  if (ok) {
+    LGFX_Sprite* sp = ui::newSprite(150, 150);
+    ok = sp != nullptr;
+    if (ok) {
       sp->fillScreen(TFT_BLACK);
-      float scale = 150.0f / (width > 0 ? width : 300);
-      sp->drawJpg(buf, len, 0, 0, 150, 150, 0, 0, scale, scale);
-      accent = accentFromCover(sp);
+      float scale = 150.0f / min(w, h);   // fuellt das Quadrat, nicht quadratische Bilder werden mittig beschnitten
+      ok = sp->drawJpg(buf, len, 0, 0, 150, 150, 0, 0, scale, scale, datum_t::middle_center);
+      if (ok) out = sp;
+      else ui::freeSprite(sp);
     }
-    free(buf);
   }
+  free(buf);
+  return ok;
+}
+
+static void setCover(LGFX_Sprite* sp) {
+  uint16_t accent = sp ? accentFromCover(sp) : ui::C_GREEN;
   UI_LOCK();
   LGFX_Sprite* old = st.cover;
   st.cover = sp;
@@ -132,6 +171,17 @@ static void loadCover(const String& url, int width) {
   ui::freeSprite(st.disc);
   UI_UNLOCK();
   ui::freeSprite(old);
+}
+
+// true = Cover ist fertig (geladen oder es gibt keins)
+static bool loadCover(const String& url, const String& alt) {
+  LGFX_Sprite* sp = nullptr;
+  if (!url.length()) { setCover(nullptr); return true; }
+  if (decodeCover(url, sp) || (alt.length() && decodeCover(alt, sp))) {
+    setCover(sp);
+    return true;
+  }
+  return false;
 }
 
 // ---- Netzwerk-Task (Core 0) ------------------------------------------------------------
@@ -241,11 +291,13 @@ static void handleCommand(const Cmd& c, String& lastUri) {
 }
 
 static void netTask(void*) {
-  String lastTrack, lastUri;
-  uint32_t nextPoll = 0, lastErrToast = 0, nextQueue = 0;
+  String lastTrack, lastUri, coverUrl, coverAlt;
+  uint32_t nextPoll = 0, lastErrToast = 0, nextQueue = 0, coverRetryAt = 0;
+  int coverTries = 0;   // 0 = nichts offen
   bool authShown = false;
 
   for (;;) {
+    if (otaActive) { vTaskDelay(pdMS_TO_TICKS(100)); continue; }
     xSemaphoreTake(webMutex, portMAX_DELAY);
     String code = pendingCode, cid = pendingClientId;
     bool doLogout = pendingLogout;
@@ -314,7 +366,10 @@ static void netTask(void*) {
       if (newTrack) {
         lastTrack = info.id;
         lastUri = info.uri();
-        loadCover(info.coverUrl, info.coverWidth);
+        coverUrl = info.coverUrl;
+        coverAlt = info.coverUrlAlt;
+        coverTries = 1;
+        coverRetryAt = 0;
         if (info.hasTrack) {
           int liked = spotify.missingLibraryScope() ? -1 : spotify.isLiked(lastUri);
           UI_LOCK();
@@ -322,6 +377,12 @@ static void netTask(void*) {
           UI_UNLOCK();
           nextQueue = 0;
         }
+      }
+      // Cover laden; schlaegt es fehl, spaeter nochmal (max. 4 Versuche)
+      if (coverTries > 0 && (int32_t)(millis() - coverRetryAt) >= 0) {
+        if (loadCover(coverUrl, coverAlt)) coverTries = 0;
+        else if (coverTries >= 4) { setCover(nullptr); coverTries = 0; }
+        else { coverTries++; coverRetryAt = millis() + 3000; }
       }
       // "Als Naechstes" ab und zu aktualisieren (Warteschlange kann sich aendern)
       if (info.hasTrack && (int32_t)(millis() - nextQueue) >= 0) {
@@ -390,6 +451,7 @@ static void setupStaWeb() {
     if (spotify.unverified())
       status += "<br><small class='warn'>Hinweis: Das Spotify-Zertifikat konnte nicht geprüft werden, "
                 "die Verbindung läuft deshalb ohne Zertifikatsprüfung.</small>";
+    status += "<br><small><a href='/update'>Firmware-Update per WLAN</a></small>";
     String authUrl = spotify.hasClientId() && !spotify.loggedIn() ? spotify.makeAuthUrl() : String();
     server.send(200, "text/html; charset=utf-8",
                 pageSpotify(spotify.clientId(), spotify.loggedIn(), authUrl, status, ipText));
@@ -423,6 +485,60 @@ static void setupStaWeb() {
     delay(400);
     back();
   });
+  // Update per WLAN: nur in den 10 Minuten nach Freigabe im Menue des Displays
+  server.on("/update", HTTP_GET, [] {
+    bool allowed = otaAllowedUntil && (int32_t)(otaAllowedUntil - millis()) > 0;
+    server.send(200, "text/html; charset=utf-8", pageUpdate(allowed, FW_VERSION));
+  });
+  server.on("/update", HTTP_POST,
+    [] {
+      bool ok = !Update.hasError() && otaActive;
+      bool allowed = otaAllowedUntil && (int32_t)(otaAllowedUntil - millis()) > 0;
+      String msg = ok ? String("Update installiert! Das Display startet neu.")
+                 : !allowed ? String("Nicht freigegeben: erst am Display im Menü „Update per WLAN“ wählen.")
+                 : "Update fehlgeschlagen: " + htmlEscape(Update.errorString()) +
+                   "<br>Das Display läuft mit der alten Version weiter.";
+      server.send(200, "text/html; charset=utf-8", pageSaved(msg));
+      if (ok) { delay(1500); ESP.restart(); }
+      otaActive = false;
+      UI_LOCK();
+      st.screen = ui::Screen::Player;
+      UI_UNLOCK();
+    },
+    [] {
+      HTTPUpload& up = server.upload();
+      bool allowed = otaAllowedUntil && (int32_t)(otaAllowedUntil - millis()) > 0;
+      if (up.status == UPLOAD_FILE_START) {
+        otaActive = false;
+        if (!allowed) return;
+        if (!Update.begin(UPDATE_SIZE_UNKNOWN, U_FLASH)) return;
+        otaActive = true;
+        UI_LOCK();
+        st.overlay = ui::Overlay::None;
+        st.standby = false;
+        st.screen = ui::Screen::Message;
+        st.line1 = "Update wird installiert";
+        st.line2 = "0 KB";
+        UI_UNLOCK();
+      } else if (up.status == UPLOAD_FILE_WRITE && otaActive) {
+        if (Update.write(up.buf, up.currentSize) != up.currentSize) { Update.abort(); otaActive = false; return; }
+        static uint32_t lastShow = 0;
+        if (millis() - lastShow > 300) {
+          lastShow = millis();
+          char buf[32];
+          snprintf(buf, sizeof(buf), "%u KB", (unsigned)(up.totalSize / 1024));
+          UI_LOCK();
+          st.line2 = buf;
+          UI_UNLOCK();
+          frame();
+        }
+      } else if (up.status == UPLOAD_FILE_END && otaActive) {
+        if (!Update.end(true)) otaActive = false;
+      } else if (up.status == UPLOAD_FILE_ABORTED) {
+        Update.abort();
+        otaActive = false;
+      }
+    });
   server.on("/reset", HTTP_POST, [] {
     prefs.clear();
     server.send(200, "text/html; charset=utf-8", pageSaved("Alles gelöscht. Das Display startet neu."));
@@ -516,7 +632,7 @@ static int pollButtons(Ev* evs) {
 // ---- Menue ------------------------------------------------------------------------------
 enum MenuItem {
   MI_LIKE, MI_VOLUME, MI_DEVICES, MI_QUEUE, MI_SHUFFLE, MI_REPEAT, MI_SLEEP, MI_DESIGN,
-  MI_VIZ, MI_BRIGHT, MI_STANDBY, MI_ROTATE, MI_INFO, MI_CLOSE, MI_COUNT
+  MI_VIZ, MI_BRIGHT, MI_STANDBY, MI_ROTATE, MI_UPDATE, MI_INFO, MI_CLOSE, MI_COUNT
 };
 static enum { LIST_DEVICES, LIST_QUEUE } listKind;
 static uint32_t menuTouched = 0, volSendAt = 0;
@@ -541,6 +657,8 @@ static void buildMenuRows() {   // unter UI_LOCK aufrufen
   r.push_back({"Helligkeit", BRIGHT_NAMES[cfg.bright]});
   r.push_back({"Uhr bei Pause", STANDBY_NAMES[cfg.standby]});
   r.push_back({"Bild drehen", cfg.rotate ? "gedreht" : "normal"});
+  bool otaOn = otaAllowedUntil && (int32_t)(otaAllowedUntil - millis()) > 0;
+  r.push_back({"Update per WLAN", otaOn ? "bereit" : "aus"});
   r.push_back({"Info", "›"});
   r.push_back({"Menü schließen", ""});
 }
@@ -618,9 +736,13 @@ static void activateMenuItem(int i) {   // unter UI_LOCK
     }
     case MI_DESIGN: cfg.design = (cfg.design + 1) % ui::D_COUNT; st.design = cfg.design; saveSettings(); break;
     case MI_VIZ: cfg.viz = !cfg.viz; st.showViz = cfg.viz; saveSettings(); break;
-    case MI_BRIGHT: cfg.bright = (cfg.bright + 1) % 4; saveSettings(); break;
+    case MI_BRIGHT: cfg.bright = (cfg.bright + 1) % BRIGHT_COUNT; saveSettings(); break;
     case MI_STANDBY: cfg.standby = (cfg.standby + 1) % 4; saveSettings(); break;
     case MI_ROTATE: cfg.rotate = !cfg.rotate; saveSettings(); applyRotation(); break;
+    case MI_UPDATE:
+      otaAllowedUntil = now + 10 * 60000UL;
+      toast((std::string("Update: http://") + ipText.c_str() + "/update").c_str(), 6000);
+      break;
     case MI_INFO: openInfo(); break;
     case MI_CLOSE: st.overlay = ui::Overlay::None; break;
   }
@@ -756,10 +878,9 @@ static void updateTimeAndStandby() {
   st.showViz = cfg.viz;
   UI_UNLOCK();
 
-  static uint8_t shown = 0;
   uint8_t want = BRIGHT_LEVELS[cfg.bright];
-  if (st.standby) want = min<uint8_t>(want, 22);
-  if (want != shown) { lcd.setBrightness(want); shown = want; }
+  if (st.standby) want = min<uint8_t>(want, 2);
+  brightTarget = want;
 }
 
 // ---- Setup / Loop -----------------------------------------------------------------------------
@@ -771,11 +892,21 @@ static void showMessage(const char* l1, const char* l2) {
   UI_UNLOCK();
 }
 
+// Helligkeit sanft eine Stufe nach der anderen anfahren
+static void updateBacklight() {
+  static uint32_t lastStep = 0;
+  uint8_t cur = backlight.level();
+  if (cur == brightTarget || millis() - lastStep < 25) return;
+  lastStep = millis();
+  backlight.set(cur < brightTarget ? cur + 1 : cur - 1);
+}
+
 static void frame() {
   UI_LOCK();
   ui::draw(spr, st, millis());
   UI_UNLOCK();
   spr.pushSprite(0, 0);
+  updateBacklight();
 }
 
 void setup() {
@@ -791,15 +922,19 @@ void setup() {
   prefs.begin("spotify", false);
   loadSettings();
 
+  backlight.begin();   // dunkel, bis das erste Bild steht
   lcd.init();
   applyRotation();
-  lcd.setBrightness(BRIGHT_LEVELS[cfg.bright]);
   spr.setColorDepth(16);
   spr.setPsram(true);
   if (!spr.createSprite(lcd.width(), lcd.height())) {
     spr.setPsram(false);
     spr.createSprite(lcd.width(), lcd.height());
   }
+
+  showMessage("Spotify Display", FW_VERSION);
+  frame();
+  brightTarget = BRIGHT_LEVELS[cfg.bright];
 
   if (digitalRead(PIN_BUTTON_2) == LOW) {
     showMessage("Zurücksetzen?", "Taste 3 Sekunden halten");
@@ -842,6 +977,30 @@ void setup() {
   lastInput = lastMusic = millis();
 }
 
+// WLAN-Waechter: bei Verbindungsverlust neu verbinden, nach 10 min Neustart
+static void wifiWatchdog() {
+  static uint32_t lostSince = 0, lastTry = 0;
+  if (apMode || otaActive) return;
+  uint32_t now = millis();
+  if (WiFi.status() == WL_CONNECTED) {
+    if (lostSince) {
+      UI_LOCK();
+      toast("WLAN wieder da", 1500);
+      UI_UNLOCK();
+    }
+    lostSince = 0;
+    return;
+  }
+  if (!lostSince) {
+    lostSince = lastTry = now;
+    UI_LOCK();
+    toast("WLAN getrennt, verbinde neu…", 4000);
+    UI_UNLOCK();
+  }
+  if (now - lastTry > 20000) { lastTry = now; WiFi.reconnect(); }
+  if (now - lostSince > 10 * 60000UL) ESP.restart();
+}
+
 void loop() {
   static uint32_t lastFrame = 0;
   server.handleClient();
@@ -850,9 +1009,12 @@ void loop() {
   if (st.screen == ui::Screen::Player) {
     handleEvents();
     updateTimeAndStandby();
+    wifiWatchdog();
   }
 
-  if (millis() - lastFrame < 30) { delay(1); return; }
+  // im Standby reichen 10 Bilder pro Sekunde (spart Strom und Waerme)
+  uint32_t interval = st.standby && st.overlay == ui::Overlay::None ? 100 : 30;
+  if (millis() - lastFrame < interval) { delay(1); return; }
   lastFrame = millis();
   frame();
 }
