@@ -99,6 +99,54 @@ Biquad highpass(float f, float q) {
   b.b0 = b.b2 = (1 + c) / 2 / a0; b.b1 = -(1 + c) / a0; b.a1 = -2 * c / a0; b.a2 = (1 - al) / a0;
   return b;
 }
+Biquad shelf(float f, float gainDb, bool high) {
+  double A = pow(10.0, gainDb / 40.0), w = 2 * PI_D * f / FS, c = cos(w);
+  double k = 2 * sqrt(A) * sin(w) / 2 * sqrt(2.0);      // Flankensteilheit 1
+  double s = high ? -1 : 1;
+  double a0 = (A + 1) + s * (A - 1) * c + k;
+  Biquad b;
+  b.b0 = A * ((A + 1) - s * (A - 1) * c + k) / a0;
+  b.b1 = s * 2 * A * ((A - 1) - s * (A + 1) * c) / a0;
+  b.b2 = A * ((A + 1) - s * (A - 1) * c - k) / a0;
+  b.a1 = -s * 2 * ((A - 1) + s * (A + 1) * c) / a0;
+  b.a2 = ((A + 1) + s * (A - 1) * c - k) / a0;
+  return b;
+}
+
+void toneFilters(const Tone& t, float lowHz, Biquad (&out)[TONE_FILTERS]) {
+  float low = std::min(std::max(lowHz, 25.0f), 90.0f);
+  out[0] = shelf(140, t.bass, false);
+  // Gegenläufiges Shelf: nimmt eine Bassanhebung unterhalb der Box-Grenze wieder zurück
+  out[1] = shelf(low * 0.7f, t.bass > 0 ? -t.bass : 0, false);
+  out[2] = peaking(1000, t.mid, 0.6f);
+  out[3] = shelf(5000, t.treble, true);
+}
+
+void toneResponse(const Tone& t, float lowHz, Curve& out) {
+  Biquad b[TONE_FILTERS];
+  toneFilters(t, lowHz, b);
+  for (int i = 0; i < GRID; i++) {
+    out.db[i] = 0;
+    for (auto& q : b) out.db[i] += responseDb(q, gridFreq(i));
+  }
+}
+
+float toneHeadroom(const EqSet* l, const EqSet* r, const Curve& tone) {
+  float extra = 0;
+  for (const EqSet* e : {l, r}) {
+    Curve c;
+    memset(&c, 0, sizeof c);
+    if (e) eqResponse(*e, c);
+    float before = 0, after = 0;     // vor den Reglern reservierte / jetzt nötige Reserve
+    for (int i = 0; i < GRID; i++) {
+      before = std::max(before, c.db[i]);
+      after = std::max(after, c.db[i] + tone.db[i]);
+    }
+    extra = std::max(extra, after - before);
+  }
+  return -extra;
+}
+
 float responseDb(const Biquad& b, float f) {
   float s = sinf(PI_F * f / FS), p = 4 * s * s;
   return 10.0f * log10f(magPower(b, p, p * p));

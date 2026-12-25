@@ -7,9 +7,17 @@
 #include <esp_heap_caps.h>
 #include "audio.h"
 #include "config.h"
+#include "net.h"
+#include "state.h"
 #include "store.h"
 #include "ui.h"
-#include "web.h"
+
+State state;
+static SemaphoreHandle_t stateLock = xSemaphoreCreateRecursiveMutex();
+static QueueHandle_t commands = xQueueCreate(12, sizeof(Command));
+Lock::Lock() { xSemaphoreTakeRecursive(stateLock, portMAX_DELAY); }
+Lock::~Lock() { xSemaphoreGiveRecursive(stateLock); }
+bool sendCommand(const Command& c) { return xQueueSend(commands, &c, 0) == pdTRUE; }
 
 namespace {
 // ---------------------------------------------------------------- Anzeige und Tasten
@@ -38,7 +46,31 @@ Display lcd;
 ui::Canvas canvas(&lcd);
 void show() { canvas.pushSprite(0, 0); }
 
-enum class Key { None, Boot, BootLong, Key, KeyLong };
+// Hält fest, was gerade angezeigt wird, damit die App dieselbe Seite zeigen kann
+void publish(Screen::Kind kind, const char* title = "", const char* text = "", const char* left = nullptr,
+             const char* right = nullptr, bool warning = false, float progress = 0,
+             const char* const* items = nullptr, int count = 0, int selected = 0) {
+  static Screen n;
+  n.kind = kind;
+  strlcpy(n.title, title, sizeof n.title);
+  strlcpy(n.text, text, sizeof n.text);
+  strlcpy(n.left, left ? left : "", sizeof n.left);
+  strlcpy(n.right, right ? right : "", sizeof n.right);
+  n.warning = warning;
+  n.count = std::min(count, 6);
+  for (int i = 0; i < n.count; i++) strlcpy(n.items[i], items[i], sizeof n.items[i]);
+  Lock lock;
+  Screen& s = state.screen;
+  bool same = s.kind == n.kind && !strcmp(s.title, n.title) && !strcmp(s.text, n.text) && s.count == n.count &&
+              !strcmp(s.left, n.left) && !strcmp(s.right, n.right);
+  for (int i = 0; same && i < n.count; i++) same = !strcmp(s.items[i], n.items[i]);
+  n.seq = s.seq + (same ? 0 : 1);
+  n.progress = progress;
+  n.selected = selected;
+  s = n;
+}
+
+enum class Key { None, Boot, BootLong, Key, KeyLong, Select };
 struct Button {
   int pin;
   bool down = false, longSent = false;
@@ -58,7 +90,12 @@ struct Button {
   }
 } btnBoot{PIN_BTN_BOOT}, btnKey{PIN_BTN_KEY};
 
+int selectedItem = 0;
+Key remoteCommand();   // Aufträge der App, siehe unten
+
 Key poll() {
+  Key r = remoteCommand();
+  if (r != Key::None) return r;
   int b = btnBoot.poll(), k = btnKey.poll();
   if (k) return k == 1 ? Key::Key : Key::KeyLong;
   if (b) return b == 1 ? Key::Boot : Key::BootLong;
@@ -73,6 +110,7 @@ Key waitKey() {
 }
 // true = KEY, false = BOOT
 bool ask(const char* title, const char* text, const char* left, const char* right, bool warn = false) {
+  publish(Screen::Message, title, text, left, right, warn);
   ui::message(canvas, title, text, left, right, warn);
   show();
   for (;;) {
@@ -84,21 +122,26 @@ bool ask(const char* title, const char* text, const char* left, const char* righ
 void info(const char* title, const char* text, bool warn = false) { ask(title, text, nullptr, "ok", warn); }
 int choose(const char* title, const char* const* items, int n, int sel = 0) {
   for (;;) {
+    publish(Screen::Menu, title, "", nullptr, nullptr, false, 0, items, n, sel);
     ui::menu(canvas, title, items, n, sel);
     show();
     switch (waitKey()) {
       case Key::Boot: sel = (sel + 1) % n; break;
       case Key::BootLong: sel = (sel + n - 1) % n; break;
       case Key::Key: return sel;
+      case Key::Select: if (selectedItem < n) return selectedItem; break;
       default: return -1;
     }
   }
 }
 
 // ---------------------------------------------------------------- Zustand
-store::Settings settings;
-store::Profile profile;      // aktives Profil
-bool hasProfile = false, demo = false, haveMicCal = false;
+store::Settings& settings = state.settings;
+store::Profile& profile = state.profile;
+bool &hasProfile = state.hasProfile, &demo = state.demo, &haveMicCal = state.haveMicCal;
+bool idle = false;           // true nur auf der Startseite
+int startRequest = -1;       // von der App gewünschter Ablauf
+uint32_t volumeChanged = 0, toneChanged = 0;
 dsp::Curve micCal;
 dsp::Workspace work;
 float *sweep, *pilot, *capture;
@@ -107,12 +150,31 @@ const char* const TARGETS[] = {"Neutral", "Wohnzimmer", "Warm"};
 void saveSettings() { if (!store::save(settings)) info("Fehler", "Einstellungen konnten nicht\ngespeichert werden.", true); }
 void applySound() {
   bool on = settings.eqOn && hasProfile;
-  audio::setEq(on ? &profile.eq[0] : nullptr, on ? &profile.eq[1] : nullptr);
+  audio::setSound(on ? &profile.eq[0] : nullptr, on ? &profile.eq[1] : nullptr,
+                  hasProfile ? profile.tone : settings.tone, hasProfile ? profile.lowHz : 45);
   audio::setVolume(settings.volumeDb);
 }
+void saveTone() {             // verzögert, damit Schieben am Regler den Flash schont
+  if (!toneChanged) return;
+  toneChanged = 0;
+  if (!hasProfile) store::save(settings);
+  else if (!demo) store::saveProfile(settings.profile, profile);
+}
 void loadActive() {
-  hasProfile = settings.profile >= 0 && store::loadProfile(settings.profile, profile);
+  saveTone();
+  static store::Profile p;
+  static dsp::Curve c;
+  Lock lock;
+  // Im Demo-Modus lebt das simulierte Profil nur im Arbeitsspeicher
+  if (!(demo && hasProfile)) hasProfile = settings.profile >= 0 && store::loadProfile(settings.profile, profile);
   haveMicCal = store::loadCurve(store::CurveId::MicCal, micCal);
+  state.haveRefMic = store::loadCurve(store::CurveId::RefMicCal, c);
+  state.haveReference = store::loadCurve(store::CurveId::Reference, c);
+  for (int i = 0; i < store::PROFILES; i++) {
+    state.used[i] = store::loadProfile(i, p);
+    if (state.used[i]) memcpy(state.names[i], p.name, sizeof p.name);
+  }
+  state.rev++;
   applySound();
 }
 
@@ -121,6 +183,7 @@ bool drawProgress(const char* title, const char* text, float f) {
   static uint32_t last = 0;
   if (f == 0 || millis() - last > 80) {
     last = millis();
+    publish(Screen::Progress, title, text, "Abbruch", nullptr, false, f);
     ui::progress(canvas, title, text, f, demo);
     show();
   }
@@ -189,6 +252,7 @@ bool measure(const char* title, int channel, Input input, const dsp::Curve* cal,
     }
   }
   snprintf(text, sizeof text, "%s\nAuswertung …", side);
+  publish(Screen::Progress, title, text, nullptr, nullptr, false, 1);
   ui::progress(canvas, title, text, 1, demo);
   show();
   if (!dsp::analyse(work, sweep, capture, powf(10, level / 20), windowMs, out) ||
@@ -221,6 +285,7 @@ bool showResult(const char* title, const dsp::Response& m, const dsp::EqSet& eq,
   }
   dsp::smooth(m.level, before, 1.0f / 6);
   dsp::smooth(after, after, 1.0f / 6);
+  publish(Screen::Graph, title, "", "verwerfen", "weiter");
   ui::graph(canvas, title, before, after, target, "verwerfen", "weiter");
   show();
   return waitKey() == Key::Key;
@@ -285,14 +350,40 @@ void calibrateRoom() {
     else result[c] = room[c];
   }
   audio::endMeasurement();
+  publish(Screen::Progress, "Einmessen", "Korrektur wird berechnet …", nullptr, nullptr, false, 1);
   ui::progress(canvas, "Einmessen", "Korrektur wird berechnet …", 1, demo);
   show();
   static dsp::EqSet eq[2];
   dsp::FitInfo fi[2];
   auto target = (dsp::Target)settings.target;
   computeEq(result, useRoom, target, eq, fi);
+  auto fill = [&](store::Profile& p) {
+    p.target = settings.target;
+    p.hasRoom = useRoom;
+    p.lowHz = std::max(fi[0].lowHz, fi[1].lowHz);
+    for (int c = 0; c < 2; c++) { p.eq[c] = eq[c]; store::pack(result[c], p.measured[c]); }
+  };
+  {
+    Lock lock;
+    memset(&state.preview, 0, sizeof state.preview);
+    fill(state.preview);
+    state.hasPreview = true;
+  }
   if (!showResult("Links", result[0], eq[0], fi[0], target) || !showResult("Rechts", result[1], eq[1], fi[1], target)) return;
-  if (demo) { info("Demo fertig", "Das waren simulierte Boxen, deshalb\nwird nichts gespeichert. Mit\nangeschlossenem Codec misst es echt."); return; }
+  if (demo) {
+    {
+      Lock lock;
+      if (!hasProfile) memset(&profile, 0, sizeof profile);
+      strcpy(profile.name, "Demo");
+      fill(profile);
+      hasProfile = true;
+      settings.eqOn = 1;
+      state.rev++;
+      applySound();
+    }
+    info("Demo fertig", "Das waren simulierte Boxen, deshalb\ngilt das Ergebnis nur bis zum Ausschalten.");
+    return;
+  }
 
   int slot = chooseSlot("Speichern unter", false);
   if (slot < 0) return;
@@ -301,9 +392,7 @@ void calibrateRoom() {
     memset(&p, 0, sizeof p);
     snprintf(p.name, sizeof p.name, "Profil %d", slot + 1);
   }
-  p.target = settings.target;
-  p.hasRoom = useRoom;
-  for (int c = 0; c < 2; c++) { p.eq[c] = eq[c]; store::pack(result[c], p.measured[c]); }
+  fill(p);
   if (!store::saveProfile(slot, p)) { info("Fehler", "Speichern hat nicht geklappt.", true); return; }
   settings.profile = slot;
   settings.eqOn = 1;
@@ -323,7 +412,7 @@ void calibrateMic() {
     if (demo && sel < 2) { info("Demo", "Dafür muss der Audiocodec\nangeschlossen sein."); continue; }
     if (sel == 0) {
       if (!store::loadCurve(store::CurveId::RefMicCal, refCal)) {
-        info("Datei fehlt", "Bitte zuerst die Kalibrierdatei des\nReferenzmikrofons hochladen:\nMenü, Handy / WLAN.", true);
+        info("Datei fehlt", "Bitte zuerst die Kalibrierdatei des\nReferenzmikrofons hochladen:\nin der App unter Mikrofon.", true);
         continue;
       }
       if (!ask("Referenz messen", "Sonarworks 30–50 cm vor die LINKE Box.\nDirektsignal des Interfaces an AUX links.\nStelle genau markieren!", "zurück", "messen")) continue;
@@ -334,7 +423,7 @@ void calibrateMic() {
       if (store::saveCurve(store::CurveId::Reference, r.level)) { info("Referenz gespeichert", "Weiter mit Schritt 2, an exakt\nderselben Stelle."); sel = 1; }
       else info("Fehler", "Speichern hat nicht geklappt.", true);
     } else if (sel == 1) {
-      if (!store::loadCurve(store::CurveId::Reference, ref)) { info("Referenz fehlt", "Bitte zuerst Schritt 1, oder eine\nReferenzmessung per Handy hochladen.", true); continue; }
+      if (!store::loadCurve(store::CurveId::Reference, ref)) { info("Referenz fehlt", "Bitte zuerst Schritt 1, oder eine\nReferenzmessung per App hochladen.", true); continue; }
       if (!ask("Klinkenmikrofon", "Mikrofonspitze an exakt dieselbe Stelle\nvor der LINKEN Box.", "zurück", "messen")) continue;
       bool ok = measureRetry("Abgleich", 0, Input::Mic, nullptr, 150, 0, r);
       audio::endMeasurement();
@@ -356,66 +445,111 @@ void calibrateMic() {
 }
 
 // ---------------------------------------------------------------- Übrige Menüpunkte
+void useProfile(int slot) {
+  saveTone();
+  if (demo) hasProfile = false;
+  settings.profile = slot;
+  settings.eqOn = 1;
+  saveSettings();
+  loadActive();
+}
+void deleteProfile(int slot) {
+  saveTone();
+  store::removeProfile(slot);
+  if (settings.profile == slot) { settings.profile = -1; saveSettings(); }
+  loadActive();
+}
+void renameProfile(int slot, const char* name) {
+  saveTone();
+  static store::Profile p;
+  if (!store::loadProfile(slot, p)) return;
+  memset(p.name, 0, sizeof p.name);
+  strlcpy(p.name, name, sizeof p.name);
+  store::saveProfile(slot, p);
+  loadActive();
+}
 void profiles() {
   static const char* const items[] = {"Benutzen", "Löschen"};
   int slot = chooseSlot("Profile", true);
   if (slot < 0) return;
   int a = choose("Profil", items, 2);
-  if (a == 0) { settings.profile = slot; settings.eqOn = 1; }
-  else if (a == 1 && ask("Löschen?", "Dieses Profil wirklich löschen?", "nein", "ja", true)) {
-    store::removeProfile(slot);
-    if (settings.profile == slot) settings.profile = -1;
-  } else return;
-  saveSettings();
-  loadActive();
+  if (a == 0) useProfile(slot);
+  else if (a == 1 && ask("Löschen?", "Dieses Profil wirklich löschen?", "nein", "ja", true)) deleteProfile(slot);
 }
 
-void chooseTarget() {
-  static const char* const items[] = {"Neutral (ganz gerade)", "Wohnzimmer (leicht bassig)", "Warm (mehr Bass, weniger Höhen)"};
-  int t = choose("Klangziel", items, 3, settings.target);
-  if (t < 0) return;
+void applyTarget(int t) {
   settings.target = t;
   saveSettings();
   if (!hasProfile || profile.target == t) return;
   ui::message(canvas, "Klangziel", "Korrektur wird neu berechnet …", nullptr, nullptr);
   show();
   static dsp::Response m[2];
+  static dsp::EqSet eq[2];
   dsp::FitInfo fi[2];
   for (int c = 0; c < 2; c++) store::unpack(profile.measured[c], m[c]);
-  computeEq(m, profile.hasRoom, (dsp::Target)t, profile.eq, fi);
-  profile.target = t;
-  if (!store::saveProfile(settings.profile, profile)) info("Fehler", "Speichern hat nicht geklappt.", true);
+  computeEq(m, profile.hasRoom, (dsp::Target)t, eq, fi);
+  {
+    Lock lock;
+    profile.eq[0] = eq[0];
+    profile.eq[1] = eq[1];
+    profile.lowHz = std::max(fi[0].lowHz, fi[1].lowHz);
+    profile.target = t;
+    state.rev++;
+  }
+  if (!demo && !store::saveProfile(settings.profile, profile)) info("Fehler", "Speichern hat nicht geklappt.", true);
   applySound();
 }
+void chooseTarget() {
+  static const char* const items[] = {"Neutral (ganz gerade)", "Wohnzimmer (leicht bassig)", "Warm (mehr Bass, weniger Höhen)"};
+  int t = choose("Klangziel", items, 3, settings.target);
+  if (t >= 0) applyTarget(t);
+}
 
-void phone() {
-  static const char SSID[] = "Einmess-Amp";
-  if (!settings.wifiPass[0]) {
-    snprintf(settings.wifiPass, sizeof settings.wifiPass, "%08lu", (unsigned long)(esp_random() % 100000000UL));
-    saveSettings();
+void connectPage() {
+  uint32_t drawn = 0;
+  for (;;) {
+    if (!drawn || millis() - drawn > 1000) {
+      drawn = millis() | 1;
+      net::Status n = net::status();
+      bool own = !strcmp(n.mode, "ap");
+      String st = own ? String("Mit Kamera scannen") : !strcmp(n.mode, "home") ? "http://" + n.ip : String("Verbindet …");
+      publish(Screen::Message, "App verbinden", "Am Gerät wird der Code angezeigt.", nullptr, "fertig");
+      ui::connect(canvas, n.ssid.c_str(), settings.wifiPass, st.c_str(), own);
+      show();
+    }
+    Key k = poll();
+    if (k != Key::None && k != Key::Select) return;
+    delay(5);
   }
-  if (!web::begin(SSID, settings.wifiPass)) { web::end(); info("Fehler", "WLAN startet nicht.", true); return; }
-  char t[160];
-  snprintf(t, sizeof t, "WLAN: %s\nPasswort: %s\nDann im Browser öffnen:\nhttp://192.168.4.1", SSID, settings.wifiPass);
-  ui::message(canvas, "Handy verbinden", t, nullptr, "beenden");
-  show();
-  while (poll() == Key::None) { web::handle(); delay(2); }
-  web::end();
-  if (web::changed()) loadActive();
+}
+void wifiMenu() {
+  for (int sel = 0;;) {
+    const char* items[] = {"App verbinden", settings.wifiOn ? "WLAN ausschalten" : "WLAN einschalten", "Heim-WLAN vergessen"};
+    sel = choose("App / WLAN", items, 3, sel);
+    if (sel < 0) return;
+    if (sel == 0) {
+      if (!settings.wifiOn) { settings.wifiOn = 1; saveSettings(); net::setEnabled(true); }
+      connectPage();
+    } else if (sel == 1) {
+      settings.wifiOn = !settings.wifiOn;
+      saveSettings();
+      net::setEnabled(settings.wifiOn);
+    } else if (ask("Heim-WLAN vergessen?", "Das Gerät macht danach wieder\nsein eigenes WLAN auf.", "nein", "ja", true)) net::forgetHome();
+  }
 }
 
 void mainMenu() {
   for (int sel = 0;;) {
     char target[40];
     snprintf(target, sizeof target, "Klangziel: %s", TARGETS[settings.target]);
-    const char* items[] = {"Einmessen", "Profile", target, "Mikrofon kalibrieren", "Handy / WLAN", "Anzeige drehen"};
+    const char* items[] = {"Einmessen", "Profile", target, "Mikrofon kalibrieren", "App / WLAN", "Anzeige drehen"};
     sel = choose("Menü", items, 6, sel);
     switch (sel) {
-      case 0: calibrateRoom(); audio::endMeasurement(); return;
+      case 0: calibrateRoom(); state.hasPreview = false; audio::endMeasurement(); return;
       case 1: profiles(); break;
       case 2: chooseTarget(); break;
       case 3: calibrateMic(); break;
-      case 4: phone(); break;
+      case 4: wifiMenu(); break;
       case 5:
         settings.flipped = !settings.flipped;
         lcd.setRotation(settings.flipped ? 1 : 3);
@@ -424,6 +558,46 @@ void mainMenu() {
       default: return;
     }
   }
+}
+
+Key remoteCommand() {
+  Command c;
+  if (xQueueReceive(commands, &c, 0) != pdTRUE) return Key::None;
+  switch (c.type) {
+    case Command::Key:
+    case Command::Select: {
+      if (c.seq != state.screen.seq || state.screen.kind == Screen::Home) return Key::None;   // galt einer alten Seite
+      if (c.type == Command::Key) return c.value == 0 ? Key::Boot : c.value == 1 ? Key::Key : Key::KeyLong;
+      if (state.screen.kind != Screen::Menu) return Key::None;
+      selectedItem = c.value;
+      return Key::Select;
+    }
+    case Command::Volume:
+      settings.volumeDb = c.value;
+      audio::setVolume(c.value);
+      volumeChanged = millis() | 1;
+      break;
+    case Command::EqOn: settings.eqOn = c.value; applySound(); saveSettings(); break;
+    case Command::Tone: {
+      Lock lock;
+      (hasProfile ? profile.tone : settings.tone) = c.tone;
+      state.rev++;
+      toneChanged = millis() | 1;
+      applySound();
+      break;
+    }
+    case Command::Mute: audio::mute(c.value); break;
+    default:
+      if (!idle) break;                   // nur auf der Startseite erlaubt
+      if (c.type == Command::UseProfile) { if (state.used[c.value]) useProfile(c.value); }
+      else if (c.type == Command::Target) applyTarget(c.value);
+      else if (c.type == Command::Rename) renameProfile(c.value, c.text);
+      else if (c.type == Command::Delete) deleteProfile(c.value);
+      else if (c.type == Command::Start) startRequest = c.value;
+      else if (c.type == Command::Reload) loadActive();
+      else if (c.type == Command::DeviceName) { { Lock lock; strlcpy(settings.name, c.text, sizeof settings.name); } saveSettings(); }
+  }
+  return Key::None;
 }
 
 // Nicht ps_malloc: das liefert bei der LilyGo-Board-Definition des Arduino-Cores immer nullptr
@@ -476,12 +650,30 @@ void appSetup() {
   demo = !audio::begin();
   Serial.println(demo ? "Kein ES8388 gefunden: Demo-Modus" : "ES8388 bereit");
   loadActive();
+  uint64_t mac = ESP.getEfuseMac();         // Byte 4 und 5 sind die letzten beiden der Hardware-Adresse
+  snprintf(state.id, sizeof state.id, "%02X%02X", (unsigned)(mac >> 32) & 0xFF, (unsigned)(mac >> 40) & 0xFF);
+  net::setEnabled(settings.wifiOn);
+  net::begin();
 }
 
 void appLoop() {
-  static uint32_t lastDraw = 0, volumeChanged = 0;
+  static uint32_t lastDraw = 0, drawnRev = 0;
+  static int drawnVolume = 1, drawnEq = -1;
   static bool redraw = true;
+  idle = true;
   Key k = poll();
+  idle = false;
+  if (startRequest >= 0) {
+    int what = startRequest;
+    startRequest = -1;
+    if (what == 0) calibrateRoom(); else calibrateMic();
+    state.hasPreview = false;
+    audio::endMeasurement();
+    redraw = true;
+    return;
+  }
+  // Änderungen aus der App sofort anzeigen
+  if (drawnRev != state.rev || drawnVolume != settings.volumeDb || drawnEq != settings.eqOn) redraw = true;
   switch (k) {
     case Key::Boot:
     case Key::Key:
@@ -501,6 +693,8 @@ void appLoop() {
   }
   // Lautstärke erst speichern, wenn sie eine Weile gleich blieb (schont den Flash)
   if (volumeChanged && millis() - volumeChanged > 5000) { volumeChanged = 0; saveSettings(); }
+  if (toneChanged && millis() - toneChanged > 2000) saveTone();
+  if (redraw) publish(Screen::Home);
   if (redraw || (!demo && millis() - lastDraw > 80)) {
     static float l = 0, r = 0;
     float a = 0, b = 0;
@@ -511,6 +705,9 @@ void appLoop() {
     show();
     lastDraw = millis();
     redraw = false;
+    drawnRev = state.rev;
+    drawnVolume = settings.volumeDb;
+    drawnEq = settings.eqOn;
   }
   delay(5);
 }

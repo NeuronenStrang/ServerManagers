@@ -6,8 +6,9 @@
 namespace audio {
 bool begin();                       // false: kein Codec -> Demo-Modus
 void setVolume(float db);
-void setEq(const dsp::EqSet* left, const dsp::EqSet* right);  // nullptr = ohne Korrektur
-void levels(float& l, float& r);    // Spitzenpegel seit dem letzten Aufruf
+void setSound(const dsp::EqSet* left, const dsp::EqSet* right, const dsp::Tone& tone, float lowHz);  // nullptr = ohne Korrektur
+void levels(float& l, float& r, int reader = 0);   // Spitzenpegel seit dem letzten Aufruf dieses Lesers (0 Anzeige, 1 App)
+void mute(bool on);
 
 enum class Result { Ok, Aborted, DeviceError };
 // Schaltet Musik ab, spielt `play` auf einem Kanal und nimmt gleichzeitig auf (blockiert).

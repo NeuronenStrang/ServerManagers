@@ -24,4 +24,5 @@ void message(Canvas& c, const char* title, const char* text, const char* left, c
 void progress(Canvas& c, const char* title, const char* text, float fraction, bool demo);
 void graph(Canvas& c, const char* title, const dsp::Curve& before, const dsp::Curve& after,
            const dsp::Curve& target, const char* left, const char* right);
+void connect(Canvas& c, const char* ssid, const char* code, const char* status, bool ownWifi);
 }  // namespace ui

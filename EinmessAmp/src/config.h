@@ -1,6 +1,8 @@
 // Verdrahtung und Grundeinstellungen. Bei anderer Verkabelung nur hier ändern.
 #pragma once
 
+#define FW_VERSION "1.1.0"
+
 // ES8388-Audiocodec an der Stiftleiste des T-Display S3
 #define PIN_I2C_SDA 18
 #define PIN_I2C_SCL 17

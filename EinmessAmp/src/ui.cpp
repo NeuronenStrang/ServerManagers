@@ -165,4 +165,26 @@ void graph(Canvas& c, const char* title, const dsp::Curve& before, const dsp::Cu
   text(c, "vorher", W - 18 - w, 10, lgfx::top_right);
   footer(c, left, right);
 }
+
+void connect(Canvas& c, const char* ssid, const char* code, const char* status, bool ownWifi) {
+  header(c, "App verbinden");
+  int x = 10;
+  if (ownWifi) {
+    char q[96];
+    snprintf(q, sizeof q, "WIFI:T:WPA;S:%s;P:%s;;", ssid, code);
+    c.fillRect(8, 36, 106, 106, 0xFFFFFFu);
+    c.qrcode(q, 13, 41, 96, 4);
+    x = 126;
+  }
+  font(c, font_small, DIM);
+  text(c, "WLAN", x, 38, lgfx::top_left);
+  text(c, ownWifi ? "Code und Passwort" : "Code", x, 78, lgfx::top_left);
+  font(c, font_medium, TEXT);
+  text(c, ssid, x, 54, lgfx::top_left);
+  font(c, font_medium, ACCENT);
+  text(c, code, x, 94, lgfx::top_left);
+  font(c, font_small, DIM);
+  text(c, status, x, 122, lgfx::top_left);
+  footer(c, nullptr, "fertig");
+}
 }  // namespace ui

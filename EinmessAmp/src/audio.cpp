@@ -8,13 +8,13 @@
 
 namespace audio {
 namespace {
-constexpr int BLOCK = 240;
+constexpr int BLOCK = 240, FILTERS = dsp::TONE_FILTERS + dsp::MAX_FILTERS;
 i2s_chan_handle_t tx, rx;
 Es8388 codec;
 bool present = false;
 
 struct Chain {
-  dsp::Biquad eq[2][dsp::MAX_FILTERS];
+  dsp::Biquad eq[2][FILTERS];   // zuerst die Klangregler, dann die Korrektur
   int count[2] = {0, 0};
   float gain[2] = {0, 0};
 };
@@ -22,7 +22,7 @@ portMUX_TYPE lock = portMUX_INITIALIZER_UNLOCKED;
 Chain wanted;
 float eqTrim[2] = {1, 1}, volume = 0;
 bool dirty = true;
-std::atomic<float> peak[2];
+std::atomic<float> peak[2][2];
 
 // Messauftrag: wird vollständig gefüllt, bevor `job` gesetzt wird
 struct Job {
@@ -41,7 +41,7 @@ int32_t toI2s(float x) {
 void task(void*) {
   static int32_t io[BLOCK * 2];
   static Chain chain;
-  dsp::BiquadState st[2][dsp::MAX_FILTERS];
+  dsp::BiquadState st[2][FILTERS];
   float gain[2] = {0, 0};
   int pos = 0;
   for (;;) {
@@ -82,7 +82,7 @@ void task(void*) {
         }
         // Ungültige Zustände dürfen nie auf den Lautsprechern stehen bleiben
         for (auto& s : st[ch]) if (!std::isfinite(s.z1) || !std::isfinite(s.z2)) s = {};
-        if (pk > peak[ch]) peak[ch] = pk;
+        for (auto& reader : peak) if (pk > reader[ch]) reader[ch] = pk;
       }
     }
     i2s_channel_write(tx, io, sizeof io, &n, 200);
@@ -132,15 +132,22 @@ void setVolume(float db) {
   taskEXIT_CRITICAL(&lock);
 }
 
-void setEq(const dsp::EqSet* l, const dsp::EqSet* r) {
+void setSound(const dsp::EqSet* l, const dsp::EqSet* r, const dsp::Tone& tone, float lowHz) {
   Chain c;
+  dsp::Curve tc;
+  dsp::toneResponse(tone, lowHz, tc);
+  const float reserve = powf(10, dsp::toneHeadroom(l, r, tc) / 20);
+  dsp::Biquad tf[dsp::TONE_FILTERS];
+  dsp::toneFilters(tone, lowHz, tf);
   const dsp::EqSet* e[2] = {l, r};
   float trim[2];
   for (int ch = 0; ch < 2; ch++) {
-    c.count[ch] = e[ch] ? e[ch]->count : 0;
-    trim[ch] = e[ch] ? powf(10, e[ch]->trimDb / 20) : 1;
-    for (int k = 0; k < c.count[ch]; k++)
-      c.eq[ch][k] = dsp::peaking(e[ch]->filter[k].f, e[ch]->filter[k].gain, e[ch]->filter[k].q);
+    int n = e[ch] ? e[ch]->count : 0;
+    c.count[ch] = dsp::TONE_FILTERS + n;
+    trim[ch] = reserve * (e[ch] ? powf(10, e[ch]->trimDb / 20) : 1);
+    std::copy(tf, tf + dsp::TONE_FILTERS, c.eq[ch]);
+    for (int k = 0; k < n; k++)
+      c.eq[ch][dsp::TONE_FILTERS + k] = dsp::peaking(e[ch]->filter[k].f, e[ch]->filter[k].gain, e[ch]->filter[k].q);
   }
   taskENTER_CRITICAL(&lock);
   wanted = c;
@@ -150,7 +157,8 @@ void setEq(const dsp::EqSet* l, const dsp::EqSet* r) {
   taskEXIT_CRITICAL(&lock);
 }
 
-void levels(float& l, float& r) { l = peak[0].exchange(0); r = peak[1].exchange(0); }
+void levels(float& l, float& r, int reader) { l = peak[reader][0].exchange(0); r = peak[reader][1].exchange(0); }
+void mute(bool on) { if (present) codec.mute(on); }
 
 Result playRecord(const float* play, int nPlay, float amp, int channel, Input input, float* cap,
                   int nCap, const std::function<bool(float)>& onProgress) {

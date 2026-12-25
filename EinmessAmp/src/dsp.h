@@ -37,7 +37,15 @@ inline float process(const Biquad& c, BiquadState& s, float x) {
 Biquad peaking(float f, float gainDb, float q);
 Biquad lowpass(float f, float q);
 Biquad highpass(float f, float q);
+Biquad shelf(float f, float gainDb, bool high);
 float responseDb(const Biquad& b, float f);
+
+// ---- Klangregler: persönlicher Geschmack, liegt über der Raumkorrektur ----
+constexpr int TONE_FILTERS = 4;
+constexpr float TONE_MAX_DB = 6.0f;
+struct Tone { float bass, mid, treble; };   // je -6..+6 dB
+// lowHz: tiefste Frequenz, die die Box schafft. Darunter wird Bass nie angehoben.
+void toneFilters(const Tone& t, float lowHz, Biquad (&out)[TONE_FILTERS]);
 
 struct Peq { float f, gain, q; };
 struct EqSet {
@@ -46,6 +54,10 @@ struct EqSet {
   float trimDb;      // Gesamtpegel des Kanals (<= 0): Übersteuerungsreserve + Balance
 };
 void eqResponse(const EqSet& e, Curve& out);   // ohne trimDb
+void toneResponse(const Tone& t, float lowHz, Curve& out);
+// Zusätzliche Absenkung (<= 0), damit Korrektur plus Klangregler nicht übersteuern.
+// Gilt für beide Kanäle gemeinsam, damit die Balance erhalten bleibt. eq darf nullptr sein.
+float toneHeadroom(const EqSet* l, const EqSet* r, const Curve& tone);
 
 // ---- Messung ----
 void makeSweep(float* out, int n, float f1, float f2);  // Spitzenwert 1.0

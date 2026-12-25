@@ -128,6 +128,27 @@ int main() {
   float d = meanDb(L.level, 300, 3000) + meanDb(a, 300, 3000) + el.trimDb - meanDb(R.level, 300, 3000) - meanDb(b, 300, 3000) - er.trimDb;
   CHECK(fabsf(d) < 0.1f && el.trimDb <= tl && er.trimDb <= tr, "Balance links/rechts: Rest %.2f dB", d);
 
+  // 10. Klangregler
+  auto at = [&](const Curve& c, float f) { return c.db[gridIndex(f)]; };
+  toneResponse({6, 0, 0}, 50, c);
+  CHECK(at(c, 80) > 3 && at(c, 20) < 1.5f && fabsf(at(c, 1000)) < 0.3f, "Bass +6: 80 Hz %.1f, 20 Hz %.1f, 1 kHz %.1f dB", at(c, 80), at(c, 20), at(c, 1000));
+  toneResponse({-6, 0, 0}, 50, c);
+  CHECK(at(c, 25) < -5, "Bass -6: 25 Hz %.1f dB", at(c, 25));
+  toneResponse({0, 0, 6}, 50, c);
+  CHECK(fabsf(at(c, 18000) - 6) < 0.6f && fabsf(at(c, 200)) < 0.2f, "Hoehen +6: 18 kHz %.1f, 200 Hz %.1f dB", at(c, 18000), at(c, 200));
+  toneResponse({0, -4, 0}, 50, c);
+  CHECK(fabsf(at(c, 1000) + 4) < 0.1f, "Mitten -4: 1 kHz %.1f dB", at(c, 1000));
+  toneResponse({0, 0, 0}, 50, c);
+  CHECK(fabsf(at(c, 20)) < 0.01f && fabsf(at(c, 15000)) < 0.01f && toneHeadroom(&el, &er, c) > -0.01f, "Regler auf 0 aendern nichts");
+  bool safe = true;
+  for (float bs : {-6.f, 0.f, 6.f}) for (float m : {-6.f, 0.f, 6.f}) for (float t : {-6.f, 0.f, 6.f}) {
+    toneResponse({bs, m, t}, 45, c);
+    float h = toneHeadroom(&el, &er, c);
+    eqResponse(el, a); eqResponse(er, b);
+    for (int i = 0; i < GRID; i++) safe &= a.db[i] + c.db[i] + el.trimDb + h < 0.01f && b.db[i] + c.db[i] + er.trimDb + h < 0.01f;
+  }
+  CHECK(safe, "Keine Uebersteuerung bei allen Reglerstellungen");
+
   printf("\n%s\n", fails ? "FEHLGESCHLAGEN" : "Alle Tests bestanden");
   return fails != 0;
 }

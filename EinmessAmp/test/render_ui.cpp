@@ -29,4 +29,6 @@ int main(int, char** a) {
   eqResponse(e, after);
   for (int i = 0; i < GRID; i++) { after.db[i] += r.level.db[i]; t.db[i] = f.refDb + targetDb(Target::Room, gridFreq(i)); }
   ui::graph(c, "Links", r.level, after, t, "verwerfen", "weiter"); save(c, d + "6.ppm");
+  ui::connect(c, "Einmess-3F38", "04711234", "Mit Kamera scannen", true); save(c, d + "7.ppm");
+  ui::connect(c, "Mein Heimnetz", "04711234", "http://192.168.178.42", false); save(c, d + "8.ppm");
 }
