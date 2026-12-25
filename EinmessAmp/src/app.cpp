@@ -366,6 +366,7 @@ void calibrateRoom() {
   {
     Lock lock;
     memset(&state.preview, 0, sizeof state.preview);
+    state.preview.tone = hasProfile ? profile.tone : settings.tone;
     fill(state.preview);
     state.hasPreview = true;
   }
@@ -373,7 +374,7 @@ void calibrateRoom() {
   if (demo) {
     {
       Lock lock;
-      if (!hasProfile) memset(&profile, 0, sizeof profile);
+      if (!hasProfile) { memset(&profile, 0, sizeof profile); profile.tone = settings.tone; }
       strcpy(profile.name, "Demo");
       fill(profile);
       hasProfile = true;
@@ -391,6 +392,7 @@ void calibrateRoom() {
   if (!store::loadProfile(slot, p)) {
     memset(&p, 0, sizeof p);
     snprintf(p.name, sizeof p.name, "Profil %d", slot + 1);
+    p.tone = hasProfile ? profile.tone : settings.tone;   // Klangregler übernehmen
   }
   fill(p);
   if (!store::saveProfile(slot, p)) { info("Fehler", "Speichern hat nicht geklappt.", true); return; }
