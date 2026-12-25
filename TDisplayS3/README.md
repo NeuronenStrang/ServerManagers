@@ -1,5 +1,6 @@
 # Projekte für den LilyGO T-Display-S3
 
+- **[Dokumentation](Dokumentation/README.md)**: Entwicklung, Funktionsweise und komplette Einrichtungsanleitung
 - [Spotify-Player](SpotifyPlayer/README.md): zeigt und steuert, was auf Spotify läuft
 - [Rizz Bot](RizzBot/README.md): Roboter mit Anmachsprüchen und Rizz-O-Meter
 - Game Server Status Monitor (diese Seite)
